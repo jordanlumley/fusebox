@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fusebox-dev/fusebox/pkg/protocol"
+	"github.com/jordanlumley/fusebox/pkg/protocol"
 )
 
 // HeaderRequestID is the canonical request correlation header.

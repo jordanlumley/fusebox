@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fusebox-dev/fusebox/pkg/chaos"
-	"github.com/fusebox-dev/fusebox/pkg/policy"
-	"github.com/fusebox-dev/fusebox/internal/proxy"
+	"github.com/jordanlumley/fusebox/pkg/chaos"
+	"github.com/jordanlumley/fusebox/pkg/policy"
+	"github.com/jordanlumley/fusebox/internal/proxy"
 )
 
 func TestProxyOpenAIEditAndApproveRewritesArgs(t *testing.T) {

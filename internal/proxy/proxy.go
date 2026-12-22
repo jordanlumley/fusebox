@@ -15,11 +15,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fusebox-dev/fusebox/pkg/audit"
-	"github.com/fusebox-dev/fusebox/pkg/fuses"
-	"github.com/fusebox-dev/fusebox/pkg/obs"
-	"github.com/fusebox-dev/fusebox/pkg/policy"
-	"github.com/fusebox-dev/fusebox/pkg/pricing"
+	"github.com/jordanlumley/fusebox/pkg/audit"
+	"github.com/jordanlumley/fusebox/pkg/fuses"
+	"github.com/jordanlumley/fusebox/pkg/obs"
+	"github.com/jordanlumley/fusebox/pkg/policy"
+	"github.com/jordanlumley/fusebox/pkg/pricing"
 )
 
 // Config configures the Fusebox Data Plane proxy.

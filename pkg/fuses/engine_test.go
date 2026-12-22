@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fusebox-dev/fusebox/pkg/policy"
-	"github.com/fusebox-dev/fusebox/pkg/protocol"
+	"github.com/jordanlumley/fusebox/pkg/policy"
+	"github.com/jordanlumley/fusebox/pkg/protocol"
 )
 
 func TestSpendVelocityAndTenantDowngrade(t *testing.T) {

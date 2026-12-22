@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fusebox-dev/fusebox/pkg/protocol"
+	"github.com/jordanlumley/fusebox/pkg/protocol"
 )
 
 func TestLoggerRedactsSecretsAndSensitiveKeys(t *testing.T) {

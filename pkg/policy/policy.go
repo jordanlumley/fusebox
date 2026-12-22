@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/fusebox-dev/fusebox/pkg/protocol"
+	"github.com/jordanlumley/fusebox/pkg/protocol"
 )
 
 // Type aliases onto pkg/protocol so policy types have a single source of truth.

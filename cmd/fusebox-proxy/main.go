@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -11,19 +12,27 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/fusebox-dev/fusebox/internal/proxy"
-	"github.com/fusebox-dev/fusebox/pkg/obs"
-	"github.com/fusebox-dev/fusebox/pkg/policy"
+	"github.com/jordanlumley/fusebox/internal/proxy"
+	"github.com/jordanlumley/fusebox/pkg/obs"
+	"github.com/jordanlumley/fusebox/pkg/policy"
 )
+
+var version = "dev"
 
 func main() {
 	port := flag.String("port", envOrDefault("PORT", "4100"), "HTTP listen port")
-	upstreamURL := flag.String("upstream", envOrDefault("UPSTREAM_URL", "http://127.0.0.1:4300"), "Upstream LLM/MCP base URL")
-	cloudURL := flag.String("cloud", envOrDefault("CLOUD_URL", "http://127.0.0.1:4200"), "Fusebox Control Plane URL (empty for standalone mode)")
-	apiKey := flag.String("api-key", envOrDefault("FUSEBOX_API_KEY", ""), "Optional Fusebox API key (proxy:ingest) for cloud sync auth")
+	upstreamURL := flag.String("upstream", envOrDefault("UPSTREAM_URL", "https://api.openai.com"), "Upstream LLM or MCP base URL")
+	cloudURL := flag.String("cloud", envOrDefault("CLOUD_URL", ""), "Optional control plane URL for live policy sync and remote approvals")
+	apiKey := flag.String("api-key", envOrDefault("FUSEBOX_API_KEY", ""), "Optional Bearer API key (proxy:ingest) for control plane sync")
 	policyFile := flag.String("policy", envOrDefault("POLICY_FILE", "fusebox.yaml"), "Path to fusebox.yaml policy file")
-	auditFile := flag.String("audit", envOrDefault("AUDIT_FILE", ""), "Optional append-only JSONL audit ledger path")
+	auditFile := flag.String("audit", envOrDefault("AUDIT_FILE", ""), "Optional append-only SHA-256 JSONL audit ledger path")
+	showVersion := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("fusebox-proxy %s\n", version)
+		return
+	}
 
 	logger := obs.NewLogger("fusebox-proxy", slog.LevelInfo)
 	metrics := obs.NewRegistry()
@@ -34,7 +43,7 @@ func main() {
 			pol = loaded
 			logger.Info("loaded policy", "policy_file", *policyFile, "tool_rules", len(pol.Tools))
 		} else {
-			logger.Warn("using default policy", "error", err.Error())
+			logger.Info("using built-in default policy", "policy_file", *policyFile, "reason", err.Error())
 		}
 	}
 
@@ -58,7 +67,7 @@ func main() {
 
 	if strings.TrimSpace(*cloudURL) != "" {
 		p.StartSync(ctx)
-		logger.Info("live policy sync connected", "cloud_url", *cloudURL, "api_key_configured", strings.TrimSpace(*apiKey) != "")
+		logger.Info("live policy sync enabled", "cloud_url", *cloudURL, "auth_enabled", strings.TrimSpace(*apiKey) != "")
 	}
 
 	handler := obs.RequestID(obs.RecoverAndLog(logger, metrics, p))
@@ -70,7 +79,7 @@ func main() {
 	}
 
 	go func() {
-		logger.Info("listening", "addr", "http://127.0.0.1"+addr, "upstream_url", *upstreamURL)
+		logger.Info("listening", "version", version, "addr", "http://127.0.0.1"+addr, "upstream_url", *upstreamURL)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logger.Error("server error", "error", err.Error())
 			os.Exit(1)

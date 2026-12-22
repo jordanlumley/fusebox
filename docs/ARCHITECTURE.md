@@ -1,45 +1,46 @@
-# Fusebox (Open-Source Data Plane) — Architecture
+# Fusebox — Architecture
 
-**Repository:** `~/Projects/fusebox` (Public · Apache-2.0)  
-**Companion Private Repo:** `~/Projects/fusebox-cloud` (Proprietary SaaS Control Plane & Web App)
-
----
-
-## 1. Why Two Separate Repositories?
-
-Post the March 2026 LiteLLM PyPI supply-chain incident, engineering teams will not route production OpenAI, Anthropic, or MCP master credentials through opaque binaries or bloated dependency trees.
-
-Splitting into two repos enforces a **hard licensing, security, and trust boundary** from Day 1:
-
-| Boundary | `fusebox` (This Repo — Apache 2.0) | `fusebox-cloud` (Private Commercial Repo) |
-|---|---|---|
-| **Role** | Auditable Data Plane Proxy + Shared Wire Protocol | SaaS Control Plane API, Entitlements, Replay, FinOps, Slack/SSO, Web UI |
-| **Runtime Dependencies** | **Zero external Go dependencies** (Go 1.24 stdlib only) | Imports `github.com/fusebox-dev/fusebox/pkg/protocol` + Postgres/Redis/Stripe/React |
-| **Binary Footprint** | `< 15 MB` static `CGO_ENABLED=0` binary (`< 1ms` overhead) | Cloud Run / Fly.io API + Cloudflare Pages SPA |
-| **Data Custody** | Runs inside customer laptop or VPC; API keys never leave customer infra | Receives only telemetry/approvals (supports metadata-only mode with redacted prompts) |
-| **Import Direction** | **Never** imports `fusebox-cloud` | Imports `fusebox/pkg/protocol` cleanly via versioned Go module |
+**Repository:** `github.com/jordanlumley/fusebox` (Public · Apache-2.0)
 
 ---
 
-## 2. Target Repository Layout (`~/Projects/fusebox`)
+## 1. Design Principles
+
+Engineering teams should never have to route production OpenAI, Anthropic, or MCP credentials through opaque binaries or bloated dependency trees.
+
+Fusebox enforces a **hard security, performance, and custody boundary** from Day 1:
+
+| Property | Fusebox Data Plane (`fusebox-proxy`) |
+|---|---|
+| **Runtime Dependencies** | **Zero external Go dependencies** (Go 1.24 stdlib only) |
+| **Binary Footprint** | `~6 MB` static `CGO_ENABLED=0` binary (`~0.10 ms/op` overhead) |
+| **Data Custody** | Runs inside your laptop or VPC; LLM API keys never leave your network |
+| **Enforcement** | Synchronous pre-execution fuses (spend/velocity, loop/oscillation, blast-radius tool rules, secret DLP) |
+| **Optional Control Plane** | Standalone by default; optionally syncs fleet policies & approvals via `--cloud` |
+
+---
+
+## 2. Repository Layout
 
 ```text
 fusebox/
 ├── cmd/
-│   ├── fusebox-proxy/      # Static data-plane binary (:4100)
-│   └── fusebox-chaos/      # Standalone runaway-agent & rogue-tool chaos CLI
-├── pkg/
-│   └── protocol/           # Public Go contract shared with fusebox-cloud & SDKs
-│                           # (Headers, Policy, RunSummary, TraceEvent, Approval, ErrorEnvelope, Capabilities)
+│   ├── fusebox-proxy/      # Static HTTP/SSE/MCP data-plane binary (:4100)
+│   └── fusebox-chaos/      # Zero-cost mock upstream & incident chaos CLI
 ├── internal/
-│   ├── policy/             # Zero-dep YAML policy parser & rule matcher
+│   └── proxy/              # OpenAI, Anthropic (incl. stream:true SSE), and MCP reverse proxy
+├── pkg/
+│   ├── protocol/           # Canonical headers, Policy, RunSummary, TraceEvent, ErrorEnvelope
+│   ├── policy/             # Zero-dep YAML policy parser & tool rule evaluator
 │   ├── pricing/            # Deterministic model token pricing table
 │   ├── audit/              # SHA-256 hash-chained tamper-evident JSONL ledger
 │   ├── fuses/              # Synchronous 3-fuse circuit-breaker engine
-│   ├── proxy/              # OpenAI, Anthropic, and MCP reverse proxy + Edit-and-Approve
-│   └── chaos/              # Zero-cost deterministic mock upstream + 5 incident scenarios
+│   ├── obs/                # Zero-dep slog JSON redaction, X-Request-Id, Prometheus /metrics
+│   └── chaos/              # Deterministic $0 mock upstream + 5 chaos scenarios
+├── scripts/
+│   └── install.sh          # One-line macOS & Linux installer
 ├── deploy/
-│   ├── Dockerfile          # Multi-stage scratch/distroless static build
+│   ├── Dockerfile          # Multi-stage static Distroless build
 │   └── k8s-sidecar.yaml    # Ready-to-apply Kubernetes sidecar manifest
 ├── docs/
 │   ├── ARCHITECTURE.md     # This document

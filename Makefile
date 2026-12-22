@@ -1,6 +1,8 @@
-.PHONY: test bench build dev proxy cloud demo verify clean
+.PHONY: test bench build run demo clean
 
 BIN_DIR := bin
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+LDFLAGS := -s -w -X main.version=$(VERSION)
 
 test:
 	go vet ./...
@@ -11,29 +13,20 @@ bench:
 
 build:
 	@mkdir -p $(BIN_DIR)
-	CGO_ENABLED=0 go build -o $(BIN_DIR)/fusebox-proxy ./cmd/fusebox-proxy
-	CGO_ENABLED=0 go build -o $(BIN_DIR)/fusebox-cloud ./cmd/fusebox-cloud
-	CGO_ENABLED=0 go build -o $(BIN_DIR)/fusebox-chaos ./cmd/fusebox-chaos
+	CGO_ENABLED=0 go build -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/fusebox-proxy ./cmd/fusebox-proxy
+	CGO_ENABLED=0 go build -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/fusebox-chaos ./cmd/fusebox-chaos
 
-proxy:
-	go run ./cmd/fusebox-proxy
+run: build
+	./$(BIN_DIR)/fusebox-proxy
 
-cloud:
-	START_MOCK_UPSTREAM=true SEED_DEMO=true go run ./cmd/fusebox-cloud
-
-dev: build
-	@echo "Starting Fusebox Cloud (:4200 + mock upstream :4300) and Proxy (:4100)..."
+demo: build
+	@echo "Running standalone zero-cost Fusebox demo (mock upstream :4300 -> fusebox-proxy :4100)..."
 	@trap 'kill 0' INT TERM EXIT; \
-	START_MOCK_UPSTREAM=true SEED_DEMO=true ./$(BIN_DIR)/fusebox-cloud & \
-	sleep 0.5; \
-	UPSTREAM_URL=http://127.0.0.1:4300 CLOUD_URL=http://127.0.0.1:4200 ./$(BIN_DIR)/fusebox-proxy & \
-	wait
-
-demo:
-	go run ./cmd/fusebox-chaos -scenario=all
-
-verify:
-	@curl -sf http://127.0.0.1:4200/api/v1/audit/verify && echo ""
+	./$(BIN_DIR)/fusebox-chaos -serve-mock -mock-port=4300 & \
+	sleep 0.4; \
+	UPSTREAM_URL=http://127.0.0.1:4300 POLICY_FILE=./fusebox.yaml ./$(BIN_DIR)/fusebox-proxy & \
+	sleep 0.4; \
+	./$(BIN_DIR)/fusebox-chaos -proxy=http://127.0.0.1:4100 -scenario=all
 
 clean:
 	rm -rf $(BIN_DIR)
