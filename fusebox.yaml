@@ -1,0 +1,40 @@
+# Fusebox Default Production Policy
+# Every agent run is isolated on its own circuit.
+
+limits:
+  max_usd_per_run: 2.00
+  max_usd_per_minute: 0.75
+  max_turns_per_run: 20
+  max_tokens_per_run: 120000
+
+loop_detection:
+  max_identical_tool_calls: 3
+  detect_oscillation: true
+  similarity_threshold: 0.88
+
+tenant_downgrade:
+  enabled: true
+  monthly_spend_threshold_usd: 250.00
+  fallback_model: gpt-4o-mini
+
+dlp:
+  block_secrets_egress: true
+  redact_pii_in_logs: true
+
+tools:
+  - name: block-destructive-sql
+    match: run_sql
+    when_args_match: (?i)\b(DROP|DELETE|TRUNCATE|ALTER)\b
+    action: deny
+    reason: Destructive SQL statements are blocked by policy
+
+  - name: approve-high-refund
+    match: issue_refund
+    when_arg_gt: amount_usd:500
+    action: require_approval
+    reason: Refunds above $500 require Finance/Ops approval
+
+  - name: approve-prod-deploy
+    match: deploy_production
+    action: require_approval
+    reason: Production deployments require engineer approval

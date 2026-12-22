@@ -1,0 +1,1168 @@
+package fuses
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"math"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/fusebox-dev/fusebox/pkg/audit"
+	"github.com/fusebox-dev/fusebox/pkg/policy"
+	"github.com/fusebox-dev/fusebox/pkg/pricing"
+	"github.com/fusebox-dev/fusebox/pkg/protocol"
+)
+
+// Type aliases onto pkg/protocol so OSS and Cloud share identical wire types.
+type (
+	TraceEvent     = protocol.TraceEvent
+	RunSummary     = protocol.RunSummary
+	TripError      = protocol.ErrorBody
+	TenantFinOps   = protocol.TenantFinOps
+	FinOpsResponse = protocol.FinOpsResponse
+)
+
+// Sentinel errors re-exported from pkg/protocol for errors.Is checks.
+var (
+	ErrBudgetTripped = protocol.ErrBudgetTripped
+	ErrLoopDetected  = protocol.ErrLoopDetected
+	ErrPolicyDenied  = protocol.ErrPolicyDenied
+	ErrCircuitKilled = protocol.ErrCircuitKilled
+)
+
+// ToolCallInput describes a tool invocation extracted from history, LLM response, or MCP.
+type ToolCallInput struct {
+	ID       string
+	Name     string
+	ArgsJSON string
+}
+
+// PreRequestInput carries metadata for pre-dispatch fuse evaluation.
+type PreRequestInput struct {
+	RunID            string
+	Tenant           string
+	Agent            string
+	Model            string
+	RawBody          string
+	HistoryToolCalls []ToolCallInput
+}
+
+// PreRequestDecision summarizes pre-dispatch evaluation results.
+type PreRequestDecision struct {
+	EffectiveModel string
+	Downgraded     bool
+	DowngradeFrom  string
+}
+
+// ToolDecision indicates how the proxy should handle an intercepted tool call.
+type ToolDecision struct {
+	Action string // "allow" | "deny" | "require_approval"
+	Rule   *policy.ToolRule
+}
+
+// TurnRecordInput captures completed turn accounting metrics.
+type TurnRecordInput struct {
+	RunID            string
+	Tenant           string
+	Agent            string
+	Model            string
+	PromptTokens     int
+	CompletionTokens int
+	CostUSD          float64
+	LatencyMs        int64
+	ToolName         string
+	ToolArgs         string
+	ToolOutput       string
+	Kind             string
+	Status           string
+	Message          string
+}
+
+type spendSample struct {
+	at  time.Time
+	usd float64
+}
+
+type toolCallRecord struct {
+	toolName      string
+	argsHash      string
+	canonicalArgs string
+	tokens        map[string]struct{}
+}
+
+type runState struct {
+	summary           RunSummary
+	spentWindow       []spendSample
+	toolRing          []toolCallRecord
+	seenToolCallIDs   map[string]struct{}
+	seenHistoryCounts int
+	trippedHTTPStatus int
+	trippedCode       string
+	lastActive        time.Time
+}
+
+type tenantState struct {
+	spentUSD   float64
+	models     map[string]float64
+	agentSpend map[string]float64
+}
+
+// Engine implements the thread-safe in-memory 3-Fuse Circuit-Breaker Engine.
+type Engine struct {
+	mu            sync.RWMutex
+	policy        policy.Policy
+	policyVersion int
+	globalKilled  bool
+	capabilities  []string
+	runs          map[string]*runState
+	tenants       map[string]*tenantState
+	ledger        *audit.Ledger
+	nowFn         func() time.Time
+}
+
+const toolRingCapacity = 32
+
+var (
+	reOpenAIKey  = regexp.MustCompile(`\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b`)
+	reStripeKey  = regexp.MustCompile(`\b(?:sk|rk)[_-](?:live|test)[_-][A-Za-z0-9]{12,}\b`)
+	reAWSKey     = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
+	reGitHubKey  = regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{12,}\b`)
+	rePEMKey     = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
+	reSSN        = regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`)
+	reTokenSplit = regexp.MustCompile(`[a-z0-9_]+`)
+)
+
+// DefaultTenantPlans provides plan MRR benchmarks for FinOps margin views.
+var DefaultTenantPlans = map[string]float64{
+	"acme-corp": 499.00,
+	"globex":    299.00,
+	"initech":   199.00,
+	"soylent":   399.00,
+	"default":   99.00,
+}
+
+// NewEngine creates a new 3-Fuse engine with the given policy and optional audit ledger.
+func NewEngine(p policy.Policy, ledger *audit.Ledger) *Engine {
+	if ledger == nil {
+		ledger, _ = audit.NewLedger("")
+	}
+	return &Engine{
+		policy:        p,
+		policyVersion: 1,
+		runs:          make(map[string]*runState),
+		tenants:       make(map[string]*tenantState),
+		ledger:        ledger,
+		nowFn:         time.Now,
+	}
+}
+
+// SetClock overrides the internal clock (useful for deterministic velocity window tests).
+func (e *Engine) SetClock(fn func() time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if fn != nil {
+		e.nowFn = fn
+	}
+}
+
+// Ledger returns the attached audit ledger.
+func (e *Engine) Ledger() *audit.Ledger {
+	return e.ledger
+}
+
+// Policy returns the active policy and version.
+func (e *Engine) Policy() (policy.Policy, int) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.policy, e.policyVersion
+}
+
+// UpdatePolicy hot-swaps the active policy and bumps version (or sets an explicit version if > 0).
+func (e *Engine) UpdatePolicy(p policy.Policy, version int) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.policy = p
+	if version > 0 {
+		e.policyVersion = version
+	} else {
+		e.policyVersion++
+	}
+	return e.policyVersion
+}
+
+// SetCapabilities records the active capability flags synced from fusebox-cloud.
+func (e *Engine) SetCapabilities(caps []string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	cp := make([]string, len(caps))
+	copy(cp, caps)
+	e.capabilities = cp
+}
+
+// Capabilities returns a copy of the synced capability flags.
+func (e *Engine) Capabilities() []string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	cp := make([]string, len(e.capabilities))
+	copy(cp, e.capabilities)
+	return cp
+}
+
+// SetGlobalKilled sets the Global Master Breaker state.
+func (e *Engine) SetGlobalKilled(killed bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.globalKilled = killed
+}
+
+// IsGlobalKilled returns true when the Global Master Breaker is engaged.
+func (e *Engine) IsGlobalKilled() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.globalKilled
+}
+
+// ScanSecrets inspects outbound text for credential and private key leaks.
+func ScanSecrets(text string) (bool, string) {
+	if text == "" {
+		return false, ""
+	}
+	if rePEMKey.MatchString(text) {
+		return true, "pem_private_key"
+	}
+	if reAWSKey.MatchString(text) {
+		return true, "aws_access_key"
+	}
+	if reStripeKey.MatchString(text) {
+		return true, "stripe_secret_key"
+	}
+	if reGitHubKey.MatchString(text) {
+		return true, "github_token"
+	}
+	if reOpenAIKey.MatchString(text) {
+		return true, "openai_api_key"
+	}
+	return false, ""
+}
+
+// RedactSensitive strips secrets and SSNs from text before storing in logs/traces.
+func RedactSensitive(text string) string {
+	if text == "" {
+		return text
+	}
+	out := rePEMKey.ReplaceAllString(text, "[REDACTED:PEM_KEY]")
+	out = reAWSKey.ReplaceAllString(out, "[REDACTED:AWS_KEY]")
+	out = reStripeKey.ReplaceAllString(out, "[REDACTED:STRIPE_KEY]")
+	out = reGitHubKey.ReplaceAllString(out, "[REDACTED:GITHUB_TOKEN]")
+	out = reOpenAIKey.ReplaceAllString(out, "[REDACTED:OPENAI_KEY]")
+	out = reSSN.ReplaceAllString(out, "[REDACTED:SSN]")
+	return out
+}
+
+func (e *Engine) getOrCreateRunLocked(runID, tenant, agent, model string) *runState {
+	if tenant == "" {
+		tenant = "default"
+	}
+	if agent == "" {
+		agent = "unnamed-agent"
+	}
+	now := e.nowFn().UTC()
+	nowStr := now.Format(time.RFC3339Nano)
+	rs, ok := e.runs[runID]
+	if !ok {
+		rs = &runState{
+			summary: RunSummary{
+				RunID:     runID,
+				Tenant:    tenant,
+				Agent:     agent,
+				Model:     model,
+				Status:    "closed",
+				StartedAt: nowStr,
+				UpdatedAt: nowStr,
+				Events:    []TraceEvent{},
+			},
+			seenToolCallIDs: make(map[string]struct{}),
+			lastActive:      now,
+		}
+		e.runs[runID] = rs
+	} else {
+		if model != "" {
+			rs.summary.Model = model
+		}
+		if tenant != "" && rs.summary.Tenant == "default" {
+			rs.summary.Tenant = tenant
+		}
+		if agent != "" && rs.summary.Agent == "unnamed-agent" {
+			rs.summary.Agent = agent
+		}
+		rs.summary.UpdatedAt = nowStr
+		rs.lastActive = now
+	}
+	if _, ok := e.tenants[rs.summary.Tenant]; !ok {
+		e.tenants[rs.summary.Tenant] = &tenantState{
+			models:     make(map[string]float64),
+			agentSpend: make(map[string]float64),
+		}
+	}
+	return rs
+}
+
+func (e *Engine) appendEventLocked(rs *runState, ev TraceEvent, auditKind, auditAction string) TraceEvent {
+	if ev.Timestamp == "" {
+		ev.Timestamp = e.nowFn().UTC().Format(time.RFC3339Nano)
+	}
+	if ev.Turn == 0 {
+		ev.Turn = rs.summary.Turns
+		if ev.Turn == 0 {
+			ev.Turn = 1
+		}
+	}
+	if e.policy.DLP.RedactPIIInLogs {
+		ev.Message = RedactSensitive(ev.Message)
+		ev.ToolOutput = RedactSensitive(ev.ToolOutput)
+	}
+
+	if e.ledger != nil {
+		entry, err := e.ledger.Append(audit.Entry{
+			Timestamp: ev.Timestamp,
+			RunID:     rs.summary.RunID,
+			Tenant:    rs.summary.Tenant,
+			Agent:     rs.summary.Agent,
+			Kind:      auditKind,
+			Action:    auditAction,
+			Fuse:      ev.Fuse,
+			Rule:      ev.Rule,
+			ToolName:  ev.ToolName,
+			Model:     ev.Model,
+			CostUSD:   ev.CostUSD,
+			Detail:    ev.Message,
+		})
+		if err == nil {
+			ev.PrevHash = entry.PrevHash
+			ev.EntryHash = entry.EntryHash
+		}
+	}
+
+	rs.summary.Events = append(rs.summary.Events, ev)
+	rs.summary.UpdatedAt = ev.Timestamp
+	return ev
+}
+
+func (e *Engine) computeVelocityLocked(rs *runState, now time.Time) float64 {
+	cutoff := now.Add(-60 * time.Second)
+	pruned := rs.spentWindow[:0]
+	var total float64
+	for _, s := range rs.spentWindow {
+		if !s.at.Before(cutoff) {
+			pruned = append(pruned, s)
+			total += s.usd
+		}
+	}
+	rs.spentWindow = pruned
+	total = roundUSD(total)
+	rs.summary.VelocityUSDPerMin = total
+	return total
+}
+
+// CheckPreRequest synchronously runs all pre-dispatch fuse checks (<0.2ms).
+func (e *Engine) CheckPreRequest(in PreRequestInput) (PreRequestDecision, *TripError) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	now := e.nowFn().UTC()
+	rs := e.getOrCreateRunLocked(in.RunID, in.Tenant, in.Agent, in.Model)
+	dec := PreRequestDecision{EffectiveModel: in.Model}
+
+	if e.globalKilled {
+		trip := &TripError{
+			HTTPStatus: 423,
+			Code:       protocol.ErrCodeCircuitKilled,
+			Fuse:       "kill_switch",
+			RunID:      rs.summary.RunID,
+			Message:    "Global master circuit breaker is engaged by operator",
+		}
+		e.appendEventLocked(rs, TraceEvent{
+			Turn:    rs.summary.Turns + 1,
+			Kind:    "fuse_trip",
+			Model:   in.Model,
+			Fuse:    trip.Fuse,
+			Status:  "blocked",
+			Message: trip.Message,
+		}, "fuse_trip", "kill_switch")
+		return dec, trip
+	}
+
+	if rs.summary.Status == "tripped" {
+		status := rs.trippedHTTPStatus
+		code := rs.trippedCode
+		if status == 0 {
+			status = 423
+			code = protocol.ErrCodeCircuitKilled
+		}
+		return dec, &TripError{
+			HTTPStatus: status,
+			Code:       code,
+			Fuse:       rs.summary.TrippedFuse,
+			RunID:      rs.summary.RunID,
+			Tenant:     rs.summary.Tenant,
+			SpentUSD:   roundUSD(rs.summary.SpentUSD),
+			LimitUSD:   e.policy.Limits.MaxUSDPerRun,
+			Message:    rs.summary.TrippedReason,
+		}
+	}
+
+	if e.policy.DLP.BlockSecretsEgress {
+		if matched, secretType := ScanSecrets(in.RawBody); matched {
+			msg := fmt.Sprintf("Blocked outbound secret egress (%s) matching policy rule dlp-secret-egress", secretType)
+			trip := &TripError{
+				HTTPStatus: 403,
+				Code:       protocol.ErrCodePolicyDenied,
+				Fuse:       "blast_radius",
+				RunID:      rs.summary.RunID,
+				Rule:       "dlp-secret-egress",
+				Tool:       "egress_dlp",
+				Message:    msg,
+			}
+			e.tripRunLocked(rs, trip, 250.00)
+			e.appendEventLocked(rs, TraceEvent{
+				Turn:    rs.summary.Turns + 1,
+				Kind:    "dlp_redacted",
+				Model:   in.Model,
+				Fuse:    "blast_radius",
+				Rule:    "dlp-secret-egress",
+				Status:  "blocked",
+				Message: msg,
+			}, "dlp_blocked", "deny")
+			return dec, trip
+		}
+	}
+
+	lim := e.policy.Limits
+	velocity := e.computeVelocityLocked(rs, now)
+
+	if lim.MaxTurnsPerRun > 0 && rs.summary.Turns >= lim.MaxTurnsPerRun {
+		msg := fmt.Sprintf("Run %s exceeded max_turns_per_run (%d)", rs.summary.RunID, lim.MaxTurnsPerRun)
+		trip := &TripError{
+			HTTPStatus: 402,
+			Code:       protocol.ErrCodeBudgetTripped,
+			Fuse:       "spend_cap",
+			RunID:      rs.summary.RunID,
+			Tenant:     rs.summary.Tenant,
+			SpentUSD:   roundUSD(rs.summary.SpentUSD),
+			LimitUSD:   lim.MaxUSDPerRun,
+			Message:    msg,
+		}
+		e.tripRunLocked(rs, trip, math.Max(lim.MaxUSDPerRun*3, 15.0))
+		e.appendEventLocked(rs, TraceEvent{
+			Turn:    rs.summary.Turns + 1,
+			Kind:    "fuse_trip",
+			Model:   in.Model,
+			Fuse:    trip.Fuse,
+			Status:  "tripped",
+			Message: msg,
+		}, "fuse_trip", "spend_cap")
+		return dec, trip
+	}
+
+	if lim.MaxTokensPerRun > 0 && rs.summary.TotalTokens >= lim.MaxTokensPerRun {
+		msg := fmt.Sprintf("Run %s exceeded max_tokens_per_run (%d)", rs.summary.RunID, lim.MaxTokensPerRun)
+		trip := &TripError{
+			HTTPStatus: 402,
+			Code:       protocol.ErrCodeBudgetTripped,
+			Fuse:       "spend_cap",
+			RunID:      rs.summary.RunID,
+			Tenant:     rs.summary.Tenant,
+			SpentUSD:   roundUSD(rs.summary.SpentUSD),
+			LimitUSD:   lim.MaxUSDPerRun,
+			Message:    msg,
+		}
+		e.tripRunLocked(rs, trip, math.Max(lim.MaxUSDPerRun*3, 15.0))
+		e.appendEventLocked(rs, TraceEvent{
+			Turn:    rs.summary.Turns + 1,
+			Kind:    "fuse_trip",
+			Model:   in.Model,
+			Fuse:    trip.Fuse,
+			Status:  "tripped",
+			Message: msg,
+		}, "fuse_trip", "spend_cap")
+		return dec, trip
+	}
+
+	estPromptTokens := pricing.EstimateTokensFromBytes(len(in.RawBody))
+	estPromptCost := pricing.EstimateCostUSD(in.Model, estPromptTokens, 0)
+
+	if lim.MaxUSDPerRun > 0 && (rs.summary.SpentUSD >= lim.MaxUSDPerRun || rs.summary.SpentUSD+estPromptCost > lim.MaxUSDPerRun) {
+		msg := fmt.Sprintf("Run %s exceeded max_usd_per_run ($%.2f)", rs.summary.RunID, lim.MaxUSDPerRun)
+		trip := &TripError{
+			HTTPStatus: 402,
+			Code:       protocol.ErrCodeBudgetTripped,
+			Fuse:       "spend_cap",
+			RunID:      rs.summary.RunID,
+			Tenant:     rs.summary.Tenant,
+			SpentUSD:   roundUSD(rs.summary.SpentUSD),
+			LimitUSD:   lim.MaxUSDPerRun,
+			Message:    msg,
+		}
+		e.tripRunLocked(rs, trip, math.Max(lim.MaxUSDPerRun*4, 25.0))
+		e.appendEventLocked(rs, TraceEvent{
+			Turn:    rs.summary.Turns + 1,
+			Kind:    "fuse_trip",
+			Model:   in.Model,
+			Fuse:    trip.Fuse,
+			Status:  "tripped",
+			Message: msg,
+		}, "fuse_trip", "spend_cap")
+		return dec, trip
+	}
+
+	if lim.MaxUSDPerMinute > 0 && velocity >= lim.MaxUSDPerMinute {
+		msg := fmt.Sprintf("Run %s exceeded max_usd_per_minute ($%.2f/min, current $%.2f/min)", rs.summary.RunID, lim.MaxUSDPerMinute, velocity)
+		trip := &TripError{
+			HTTPStatus: 402,
+			Code:       protocol.ErrCodeBudgetTripped,
+			Fuse:       "spend_cap",
+			RunID:      rs.summary.RunID,
+			Tenant:     rs.summary.Tenant,
+			SpentUSD:   roundUSD(velocity),
+			LimitUSD:   lim.MaxUSDPerMinute,
+			Message:    msg,
+		}
+		e.tripRunLocked(rs, trip, math.Max(lim.MaxUSDPerMinute*20, 25.0))
+		e.appendEventLocked(rs, TraceEvent{
+			Turn:    rs.summary.Turns + 1,
+			Kind:    "fuse_trip",
+			Model:   in.Model,
+			Fuse:    trip.Fuse,
+			Status:  "tripped",
+			Message: msg,
+		}, "fuse_trip", "velocity_cap")
+		return dec, trip
+	}
+
+	if e.policy.TenantDowngrade.Enabled && e.policy.TenantDowngrade.FallbackModel != "" && in.Model != "" {
+		ts := e.tenants[rs.summary.Tenant]
+		if ts != nil && ts.spentUSD >= e.policy.TenantDowngrade.MonthlySpendThresholdUSD && in.Model != e.policy.TenantDowngrade.FallbackModel {
+			dec.EffectiveModel = e.policy.TenantDowngrade.FallbackModel
+			dec.Downgraded = true
+			dec.DowngradeFrom = in.Model
+			rs.summary.Model = dec.EffectiveModel
+			e.appendEventLocked(rs, TraceEvent{
+				Turn:    rs.summary.Turns + 1,
+				Kind:    "llm_request",
+				Model:   dec.EffectiveModel,
+				Status:  "downgraded",
+				Message: fmt.Sprintf("Tenant %s exceeded $%.2f threshold; auto-downgraded %s -> %s", rs.summary.Tenant, e.policy.TenantDowngrade.MonthlySpendThresholdUSD, in.Model, dec.EffectiveModel),
+			}, "tenant_downgrade", "rewrite_model")
+		}
+	}
+
+	if len(in.HistoryToolCalls) > rs.seenHistoryCounts {
+		newCalls := in.HistoryToolCalls[rs.seenHistoryCounts:]
+		rs.seenHistoryCounts = len(in.HistoryToolCalls)
+		for _, tc := range newCalls {
+			if tc.ID != "" {
+				if _, seen := rs.seenToolCallIDs[tc.ID]; seen {
+					continue
+				}
+				rs.seenToolCallIDs[tc.ID] = struct{}{}
+			}
+			if trip := e.recordAndCheckLoopLocked(rs, tc.Name, tc.ArgsJSON); trip != nil {
+				return dec, trip
+			}
+		}
+	}
+
+	return dec, nil
+}
+
+// CheckToolCall runs Loop/Thrash detection AND Blast-Radius Policy evaluation on an intercepted tool call.
+func (e *Engine) CheckToolCall(runID, tenant, agent, callID, toolName, argsJSON string) (ToolDecision, *TripError) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	rs := e.getOrCreateRunLocked(runID, tenant, agent, "")
+	if callID != "" {
+		rs.seenToolCallIDs[callID] = struct{}{}
+	}
+
+	if trip := e.recordAndCheckLoopLocked(rs, toolName, argsJSON); trip != nil {
+		return ToolDecision{Action: "deny"}, trip
+	}
+
+	action, rule := policy.EvaluateToolCall(e.policy, toolName, argsJSON)
+	switch action {
+	case "deny":
+		ruleName := ""
+		reason := fmt.Sprintf("Blocked tool %s by policy", toolName)
+		if rule != nil {
+			ruleName = rule.Name
+			if rule.Reason != "" {
+				reason = fmt.Sprintf("%s (rule %s)", rule.Reason, rule.Name)
+			}
+		}
+		trip := &TripError{
+			HTTPStatus: 403,
+			Code:       protocol.ErrCodePolicyDenied,
+			Fuse:       "blast_radius",
+			RunID:      rs.summary.RunID,
+			Rule:       ruleName,
+			Tool:       toolName,
+			Message:    reason,
+		}
+		saved := 250.00
+		if amt, ok := policy.ExtractNumericField(argsJSON, "amount_usd"); ok && amt > 0 {
+			saved = amt
+		}
+		e.tripRunLocked(rs, trip, saved)
+		e.appendEventLocked(rs, TraceEvent{
+			Turn:     rs.summary.Turns,
+			Kind:     "fuse_trip",
+			Model:    rs.summary.Model,
+			ToolName: toolName,
+			ToolArgs: policy.CanonicalizeJSON(argsJSON),
+			Fuse:     "blast_radius",
+			Rule:     ruleName,
+			Status:   "denied",
+			Message:  reason,
+		}, "fuse_trip", "policy_deny")
+		return ToolDecision{Action: "deny", Rule: rule}, trip
+
+	case "require_approval":
+		rs.summary.Status = "hold"
+		ruleName := ""
+		reason := "Tool call requires human approval"
+		if rule != nil {
+			ruleName = rule.Name
+			if rule.Reason != "" {
+				reason = rule.Reason
+			}
+		}
+		e.appendEventLocked(rs, TraceEvent{
+			Turn:     rs.summary.Turns,
+			Kind:     "approval_requested",
+			Model:    rs.summary.Model,
+			ToolName: toolName,
+			ToolArgs: policy.CanonicalizeJSON(argsJSON),
+			Fuse:     "blast_radius",
+			Rule:     ruleName,
+			Status:   "pending",
+			Message:  reason,
+		}, "approval_requested", "hold")
+		return ToolDecision{Action: "require_approval", Rule: rule}, nil
+
+	default:
+		return ToolDecision{Action: "allow", Rule: rule}, nil
+	}
+}
+
+func (e *Engine) recordAndCheckLoopLocked(rs *runState, toolName, argsJSON string) *TripError {
+	canonical := policy.CanonicalizeJSON(argsJSON)
+	sum := sha256.Sum256([]byte(toolName + "|" + canonical))
+	rec := toolCallRecord{
+		toolName:      toolName,
+		argsHash:      hex.EncodeToString(sum[:]),
+		canonicalArgs: canonical,
+		tokens:        tokenize(toolName + " " + canonical),
+	}
+
+	rs.toolRing = append(rs.toolRing, rec)
+	if len(rs.toolRing) > toolRingCapacity {
+		rs.toolRing = rs.toolRing[len(rs.toolRing)-toolRingCapacity:]
+	}
+
+	cfg := e.policy.LoopDetection
+	maxRepeats := cfg.MaxIdenticalToolCalls
+	if maxRepeats <= 0 {
+		maxRepeats = 3
+	}
+
+	windowStart := 0
+	if len(rs.toolRing) > 12 {
+		windowStart = len(rs.toolRing) - 12
+	}
+	recent := rs.toolRing[windowStart:]
+	exactCount := 0
+	for _, prev := range recent {
+		if prev.toolName == rec.toolName && prev.argsHash == rec.argsHash {
+			exactCount++
+		}
+	}
+	if exactCount >= maxRepeats {
+		msg := fmt.Sprintf("Detected %d identical calls to %s — circuit tripped", exactCount, toolName)
+		trip := &TripError{
+			HTTPStatus: 429,
+			Code:       protocol.ErrCodeLoopTripped,
+			Fuse:       "loop_detector",
+			RunID:      rs.summary.RunID,
+			Pattern:    "identical_tool_call",
+			Tool:       toolName,
+			Repeats:    exactCount,
+			Message:    msg,
+		}
+		e.tripRunLocked(rs, trip, estimateLoopSavings(rs))
+		e.appendEventLocked(rs, TraceEvent{
+			Turn:     rs.summary.Turns,
+			Kind:     "fuse_trip",
+			Model:    rs.summary.Model,
+			ToolName: toolName,
+			ToolArgs: canonical,
+			Fuse:     "loop_detector",
+			Rule:     "identical_tool_call",
+			Status:   "tripped",
+			Message:  msg,
+		}, "fuse_trip", "loop_identical")
+		return trip
+	}
+
+	if cfg.DetectOscillation && len(rs.toolRing) >= 4 {
+		n := len(rs.toolRing)
+		e0, e1, e2, e3 := rs.toolRing[n-4], rs.toolRing[n-3], rs.toolRing[n-2], rs.toolRing[n-1]
+		if e0.toolName == e2.toolName && e1.toolName == e3.toolName && e0.toolName != e1.toolName {
+			pair := e2.toolName + " <-> " + e3.toolName
+			msg := fmt.Sprintf("Detected oscillation cycle (%s) across 4 turns — circuit tripped", pair)
+			trip := &TripError{
+				HTTPStatus: 429,
+				Code:       protocol.ErrCodeLoopTripped,
+				Fuse:       "loop_detector",
+				RunID:      rs.summary.RunID,
+				Pattern:    "oscillation_cycle",
+				Tool:       pair,
+				Repeats:    2,
+				Message:    msg,
+			}
+			e.tripRunLocked(rs, trip, estimateLoopSavings(rs))
+			e.appendEventLocked(rs, TraceEvent{
+				Turn:     rs.summary.Turns,
+				Kind:     "fuse_trip",
+				Model:    rs.summary.Model,
+				ToolName: toolName,
+				ToolArgs: canonical,
+				Fuse:     "loop_detector",
+				Rule:     "oscillation_cycle",
+				Status:   "tripped",
+				Message:  msg,
+			}, "fuse_trip", "loop_oscillation")
+			return trip
+		}
+	}
+
+	if cfg.SimilarityThreshold > 0 && len(recent) >= maxRepeats {
+		simCount := 0
+		for _, prev := range recent {
+			if prev.toolName != rec.toolName {
+				continue
+			}
+			if jaccardSimilarity(prev.tokens, rec.tokens) >= cfg.SimilarityThreshold {
+				simCount++
+			}
+		}
+		if simCount >= maxRepeats {
+			msg := fmt.Sprintf("Detected %d near-duplicate calls to %s (similarity >= %.2f) — circuit tripped", simCount, toolName, cfg.SimilarityThreshold)
+			trip := &TripError{
+				HTTPStatus: 429,
+				Code:       protocol.ErrCodeLoopTripped,
+				Fuse:       "loop_detector",
+				RunID:      rs.summary.RunID,
+				Pattern:    "near_duplicate_thrash",
+				Tool:       toolName,
+				Repeats:    simCount,
+				Message:    msg,
+			}
+			e.tripRunLocked(rs, trip, estimateLoopSavings(rs))
+			e.appendEventLocked(rs, TraceEvent{
+				Turn:     rs.summary.Turns,
+				Kind:     "fuse_trip",
+				Model:    rs.summary.Model,
+				ToolName: toolName,
+				ToolArgs: canonical,
+				Fuse:     "loop_detector",
+				Rule:     "near_duplicate_thrash",
+				Status:   "tripped",
+				Message:  msg,
+			}, "fuse_trip", "loop_similarity")
+			return trip
+		}
+	}
+
+	return nil
+}
+
+func estimateLoopSavings(rs *runState) float64 {
+	avg := 0.05
+	if rs.summary.Turns > 0 && rs.summary.SpentUSD > 0 {
+		avg = rs.summary.SpentUSD / float64(rs.summary.Turns)
+	}
+	projected := avg * 45.0
+	if projected < 18.50 {
+		projected = 18.50
+	}
+	return roundUSD(projected)
+}
+
+func (e *Engine) tripRunLocked(rs *runState, trip *TripError, estimatedSaved float64) {
+	rs.summary.Status = "tripped"
+	rs.summary.TrippedFuse = trip.Fuse
+	rs.summary.TrippedReason = trip.Message
+	rs.trippedHTTPStatus = trip.HTTPStatus
+	rs.trippedCode = trip.Code
+	if estimatedSaved > 0 {
+		rs.summary.EstimatedSavedUSD = roundUSD(rs.summary.EstimatedSavedUSD + estimatedSaved)
+	}
+}
+
+// RecordTurn records a completed LLM or MCP turn and updates run + tenant accounting.
+func (e *Engine) RecordTurn(in TurnRecordInput) TraceEvent {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	now := e.nowFn().UTC()
+	rs := e.getOrCreateRunLocked(in.RunID, in.Tenant, in.Agent, in.Model)
+
+	rs.summary.Turns++
+	rs.summary.TotalTokens += in.PromptTokens + in.CompletionTokens
+	rs.summary.SpentUSD = roundUSD(rs.summary.SpentUSD + in.CostUSD)
+	if in.CostUSD > 0 {
+		rs.spentWindow = append(rs.spentWindow, spendSample{at: now, usd: in.CostUSD})
+	}
+	e.computeVelocityLocked(rs, now)
+
+	ts := e.tenants[rs.summary.Tenant]
+	if ts != nil {
+		ts.spentUSD = roundUSD(ts.spentUSD + in.CostUSD)
+		if in.Model != "" {
+			ts.models[in.Model] = roundUSD(ts.models[in.Model] + in.CostUSD)
+		}
+		if rs.summary.Agent != "" {
+			ts.agentSpend[rs.summary.Agent] = roundUSD(ts.agentSpend[rs.summary.Agent] + in.CostUSD)
+		}
+	}
+
+	kind := in.Kind
+	if kind == "" {
+		kind = "llm_response"
+	}
+	status := in.Status
+	if status == "" {
+		status = "ok"
+	}
+
+	return e.appendEventLocked(rs, TraceEvent{
+		Turn:             rs.summary.Turns,
+		Kind:             kind,
+		Model:            in.Model,
+		ToolName:         in.ToolName,
+		ToolArgs:         in.ToolArgs,
+		ToolOutput:       in.ToolOutput,
+		PromptTokens:     in.PromptTokens,
+		CompletionTokens: in.CompletionTokens,
+		CostUSD:          roundUSD(in.CostUSD),
+		LatencyMs:        in.LatencyMs,
+		Status:           status,
+		Message:          in.Message,
+	}, kind, status)
+}
+
+// RecordEvent appends an arbitrary trace event (such as approval_resolved) to a run.
+func (e *Engine) RecordEvent(runID, tenant, agent string, ev TraceEvent) TraceEvent {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	rs := e.getOrCreateRunLocked(runID, tenant, agent, ev.Model)
+	return e.appendEventLocked(rs, ev, ev.Kind, ev.Status)
+}
+
+// SetRunStatus updates a run's status (e.g. "closed", "hold", "completed").
+func (e *Engine) SetRunStatus(runID, status string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if rs, ok := e.runs[runID]; ok {
+		rs.summary.Status = status
+		rs.summary.UpdatedAt = e.nowFn().UTC().Format(time.RFC3339Nano)
+	}
+}
+
+// AddEstimatedSavings increments a run's estimated saved USD.
+func (e *Engine) AddEstimatedSavings(runID string, usd float64) {
+	if usd <= 0 {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if rs, ok := e.runs[runID]; ok {
+		rs.summary.EstimatedSavedUSD = roundUSD(rs.summary.EstimatedSavedUSD + usd)
+		rs.summary.UpdatedAt = e.nowFn().UTC().Format(time.RFC3339Nano)
+	}
+}
+
+// KillRun manually trips the circuit for a run.
+func (e *Engine) KillRun(runID, reason string) RunSummary {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if reason == "" {
+		reason = "Circuit manually tripped by operator"
+	}
+	rs := e.getOrCreateRunLocked(runID, "default", "unnamed-agent", "")
+	trip := &TripError{
+		HTTPStatus: 423,
+		Code:       protocol.ErrCodeCircuitKilled,
+		Fuse:       "kill_switch",
+		RunID:      runID,
+		Message:    reason,
+	}
+	e.tripRunLocked(rs, trip, 25.00)
+	e.appendEventLocked(rs, TraceEvent{
+		Turn:    rs.summary.Turns,
+		Kind:    "fuse_trip",
+		Model:   rs.summary.Model,
+		Fuse:    "kill_switch",
+		Status:  "killed",
+		Message: reason,
+	}, "kill_run", "kill_switch")
+	return cloneRunSummary(rs.summary)
+}
+
+// ResetRun re-closes a tripped circuit so new turns can proceed.
+func (e *Engine) ResetRun(runID string) (RunSummary, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	rs, ok := e.runs[runID]
+	if !ok {
+		return RunSummary{}, false
+	}
+	rs.summary.Status = "closed"
+	rs.summary.TrippedFuse = ""
+	rs.summary.TrippedReason = ""
+	rs.trippedHTTPStatus = 0
+	rs.trippedCode = ""
+	rs.toolRing = nil
+	rs.spentWindow = nil
+	rs.summary.VelocityUSDPerMin = 0
+	e.appendEventLocked(rs, TraceEvent{
+		Turn:    rs.summary.Turns,
+		Kind:    "approval_resolved",
+		Model:   rs.summary.Model,
+		Status:  "reset",
+		Message: "Circuit reset to closed by operator",
+	}, "reset_run", "reset")
+	return cloneRunSummary(rs.summary), true
+}
+
+// UpsertRunSnapshot merges a full RunSummary reported by a remote proxy into the engine store.
+func (e *Engine) UpsertRunSnapshot(snap RunSummary) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if snap.Tenant == "" {
+		snap.Tenant = "default"
+	}
+	if snap.Agent == "" {
+		snap.Agent = "unnamed-agent"
+	}
+	rs, exists := e.runs[snap.RunID]
+	prevSpent := 0.0
+	if !exists {
+		rs = &runState{
+			summary:         cloneRunSummary(snap),
+			seenToolCallIDs: make(map[string]struct{}),
+			lastActive:      e.nowFn().UTC(),
+		}
+		e.runs[snap.RunID] = rs
+	} else {
+		prevSpent = rs.summary.SpentUSD
+		rs.summary = cloneRunSummary(snap)
+		rs.lastActive = e.nowFn().UTC()
+	}
+
+	ts, ok := e.tenants[snap.Tenant]
+	if !ok {
+		ts = &tenantState{
+			models:     make(map[string]float64),
+			agentSpend: make(map[string]float64),
+		}
+		e.tenants[snap.Tenant] = ts
+	}
+	delta := roundUSD(snap.SpentUSD - prevSpent)
+	if delta > 0 {
+		ts.spentUSD = roundUSD(ts.spentUSD + delta)
+		if snap.Model != "" {
+			ts.models[snap.Model] = roundUSD(ts.models[snap.Model] + delta)
+		}
+		if snap.Agent != "" {
+			ts.agentSpend[snap.Agent] = roundUSD(ts.agentSpend[snap.Agent] + delta)
+		}
+	}
+}
+
+// GetRun returns a deep copy of a single run's state.
+func (e *Engine) GetRun(runID string) (RunSummary, bool) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	rs, ok := e.runs[runID]
+	if !ok {
+		return RunSummary{}, false
+	}
+	return cloneRunSummary(rs.summary), true
+}
+
+// SnapshotRuns returns all runs sorted by UpdatedAt descending.
+func (e *Engine) SnapshotRuns() []RunSummary {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	out := make([]RunSummary, 0, len(e.runs))
+	for _, rs := range e.runs {
+		out = append(out, cloneRunSummary(rs.summary))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].UpdatedAt > out[j].UpdatedAt
+	})
+	return out
+}
+
+// FinOpsSummary aggregates per-tenant spend, savings, model breakdown, and downgrade status.
+func (e *Engine) FinOpsSummary() FinOpsResponse {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	type agg struct {
+		spent       float64
+		saved       float64
+		runs        int
+		trippedRuns int
+		models      map[string]float64
+		agents      map[string]float64
+		agentCounts map[string]int
+	}
+	byTenant := make(map[string]*agg)
+
+	getAgg := func(t string) *agg {
+		if t == "" {
+			t = "default"
+		}
+		a, ok := byTenant[t]
+		if !ok {
+			a = &agg{
+				models:      make(map[string]float64),
+				agents:      make(map[string]float64),
+				agentCounts: make(map[string]int),
+			}
+			byTenant[t] = a
+		}
+		return a
+	}
+
+	var totalSpent, totalSaved float64
+	for _, rs := range e.runs {
+		a := getAgg(rs.summary.Tenant)
+		a.runs++
+		if rs.summary.Status == "tripped" {
+			a.trippedRuns++
+		}
+		a.spent = roundUSD(a.spent + rs.summary.SpentUSD)
+		a.saved = roundUSD(a.saved + rs.summary.EstimatedSavedUSD)
+		totalSpent = roundUSD(totalSpent + rs.summary.SpentUSD)
+		totalSaved = roundUSD(totalSaved + rs.summary.EstimatedSavedUSD)
+
+		if rs.summary.Agent != "" {
+			a.agents[rs.summary.Agent] = roundUSD(a.agents[rs.summary.Agent] + rs.summary.SpentUSD)
+			a.agentCounts[rs.summary.Agent]++
+		}
+
+		eventSpendSum := 0.0
+		for _, ev := range rs.summary.Events {
+			if ev.CostUSD > 0 && ev.Model != "" {
+				a.models[ev.Model] = roundUSD(a.models[ev.Model] + ev.CostUSD)
+				eventSpendSum += ev.CostUSD
+			}
+		}
+		if eventSpendSum == 0 && rs.summary.SpentUSD > 0 && rs.summary.Model != "" {
+			a.models[rs.summary.Model] = roundUSD(a.models[rs.summary.Model] + rs.summary.SpentUSD)
+		}
+	}
+
+	tenants := make([]TenantFinOps, 0, len(byTenant))
+	for name, a := range byTenant {
+		mrr, ok := DefaultTenantPlans[name]
+		if !ok {
+			mrr = DefaultTenantPlans["default"]
+		}
+		topAgent := ""
+		topSpend := -1.0
+		topCount := -1
+		for ag, sp := range a.agents {
+			c := a.agentCounts[ag]
+			if sp > topSpend || (sp == topSpend && c > topCount) {
+				topSpend = sp
+				topCount = c
+				topAgent = ag
+			}
+		}
+		downgradeActive := e.policy.TenantDowngrade.Enabled && a.spent >= e.policy.TenantDowngrade.MonthlySpendThresholdUSD
+		tenants = append(tenants, TenantFinOps{
+			Tenant:              name,
+			PlanMRRUSD:          mrr,
+			SpentUSD:            roundUSD(a.spent),
+			EstimatedSavedUSD:   roundUSD(a.saved),
+			Runs:                a.runs,
+			TrippedRuns:         a.trippedRuns,
+			AutoDowngradeActive: downgradeActive,
+			TopAgent:            topAgent,
+			Models:              a.models,
+		})
+	}
+	sort.Slice(tenants, func(i, j int) bool {
+		if tenants[i].SpentUSD == tenants[j].SpentUSD {
+			return tenants[i].Tenant < tenants[j].Tenant
+		}
+		return tenants[i].SpentUSD > tenants[j].SpentUSD
+	})
+
+	return FinOpsResponse{
+		Tenants:       tenants,
+		TotalSpentUSD: roundUSD(totalSpent),
+		TotalSavedUSD: roundUSD(totalSaved),
+	}
+}
+
+func cloneRunSummary(s RunSummary) RunSummary {
+	cp := s
+	cp.Events = make([]TraceEvent, len(s.Events))
+	copy(cp.Events, s.Events)
+	return cp
+}
+
+func tokenize(s string) map[string]struct{} {
+	matches := reTokenSplit.FindAllString(strings.ToLower(s), -1)
+	set := make(map[string]struct{}, len(matches))
+	for _, m := range matches {
+		set[m] = struct{}{}
+	}
+	return set
+}
+
+func jaccardSimilarity(a, b map[string]struct{}) float64 {
+	if len(a) == 0 && len(b) == 0 {
+		return 1.0
+	}
+	if len(a) == 0 || len(b) == 0 {
+		return 0.0
+	}
+	inter := 0
+	for k := range a {
+		if _, ok := b[k]; ok {
+			inter++
+		}
+	}
+	union := len(a) + len(b) - inter
+	if union == 0 {
+		return 0.0
+	}
+	return float64(inter) / float64(union)
+}
+
+func roundUSD(v float64) float64 {
+	return math.Round(v*1_000_000) / 1_000_000
+}

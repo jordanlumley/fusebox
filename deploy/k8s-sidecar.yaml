@@ -1,0 +1,95 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fusebox-policy
+data:
+  fusebox.yaml: |
+    limits:
+      max_usd_per_run: 2.00
+      max_usd_per_minute: 0.75
+      max_turns_per_run: 20
+      max_tokens_per_run: 120000
+    loop_detection:
+      max_identical_tool_calls: 3
+      detect_oscillation: true
+      similarity_threshold: 0.88
+    tenant_downgrade:
+      enabled: true
+      monthly_spend_threshold_usd: 250.00
+      fallback_model: gpt-4o-mini
+    dlp:
+      block_secrets_egress: true
+      redact_pii_in_logs: true
+    tools:
+      - name: block-destructive-sql
+        match: run_sql
+        when_args_match: (?i)\b(DROP|DELETE|TRUNCATE|ALTER)\b
+        action: deny
+        reason: Destructive SQL statements are blocked by policy
+      - name: approve-high-refund
+        match: issue_refund
+        when_arg_gt: amount_usd:500
+        action: require_approval
+        reason: Refunds above $500 require Finance/Ops approval
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-worker-with-fusebox
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: agent-worker
+  template:
+    metadata:
+      labels:
+        app: agent-worker
+    spec:
+      containers:
+        - name: agent
+          image: your-registry/agent-worker:latest
+          env:
+            - name: OPENAI_BASE_URL
+              value: http://127.0.0.1:4100/v1
+            - name: ANTHROPIC_BASE_URL
+              value: http://127.0.0.1:4100
+        - name: fusebox-proxy
+          image: ghcr.io/fusebox-dev/fusebox-proxy:latest
+          ports:
+            - containerPort: 4100
+              name: proxy
+          env:
+            - name: PORT
+              value: "4100"
+            - name: UPSTREAM_URL
+              value: https://api.openai.com
+            - name: CLOUD_URL
+              value: https://cloud.fusebox.dev
+            - name: POLICY_FILE
+              value: /etc/fusebox/fusebox.yaml
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 4100
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+          volumeMounts:
+            - name: policy
+              mountPath: /etc/fusebox
+              readOnly: true
+      volumes:
+        - name: policy
+          configMap:
+            name: fusebox-policy

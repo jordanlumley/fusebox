@@ -1,0 +1,6 @@
+bin/
+*.log
+.DS_Store
+audit.jsonl
+.env
+.env.*
