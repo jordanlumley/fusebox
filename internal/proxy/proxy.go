@@ -542,7 +542,7 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		promptTok = respParsed.Usage.PromptTokens
 		compTok = respParsed.Usage.CompletionTokens
 		costUSD = pricing.EstimateCostUSD(modelUsed, promptTok, compTok)
-	} else {
+	} else if upstreamResp.StatusCode >= 200 && upstreamResp.StatusCode < 300 {
 		promptTok, compTok, costUSD = pricing.EstimateFallback(modelUsed, len(forwardBody), len(respBytes))
 	}
 
@@ -554,6 +554,13 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 			firstToolArgs = policy.CanonicalizeJSON(ch.Message.ToolCalls[0].Function.Arguments)
 			break
 		}
+	}
+
+	turnStatus := "ok"
+	turnMsg := ""
+	if upstreamResp.StatusCode >= 400 {
+		turnStatus = fmt.Sprintf("http_%d", upstreamResp.StatusCode)
+		turnMsg = fmt.Sprintf("Upstream returned HTTP %d (no tokens billed)", upstreamResp.StatusCode)
 	}
 
 	ev := p.engine.RecordTurn(fuses.TurnRecordInput{
@@ -568,7 +575,8 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		ToolName:         firstToolName,
 		ToolArgs:         firstToolArgs,
 		Kind:             "llm_response",
-		Status:           "ok",
+		Status:           turnStatus,
+		Message:          turnMsg,
 	})
 
 	// Pre-Execution Tool Call Interception (Loop + Blast Radius + Human Approval / Edit-and-Approve)
@@ -734,7 +742,7 @@ func (p *Proxy) streamProviderPassthrough(w http.ResponseWriter, upstreamResp *h
 	var costUSD float64
 	if promptTok > 0 || compTok > 0 {
 		costUSD = pricing.EstimateCostUSD(model, promptTok, compTok)
-	} else {
+	} else if upstreamResp.StatusCode >= 200 && upstreamResp.StatusCode < 300 {
 		outBytes := sum.OutputChars
 		if outBytes == 0 {
 			outBytes = sum.TotalBytes
@@ -746,6 +754,13 @@ func (p *Proxy) streamProviderPassthrough(w http.ResponseWriter, upstreamResp *h
 	if len(sum.ToolCalls) > 0 {
 		firstToolName = sum.ToolCalls[0].Name
 		firstToolArgs = policy.CanonicalizeJSON(sum.ToolCalls[0].ArgsJSON)
+	}
+
+	turnStatus := "streamed"
+	turnMsg := ""
+	if upstreamResp.StatusCode >= 400 {
+		turnStatus = fmt.Sprintf("http_%d", upstreamResp.StatusCode)
+		turnMsg = fmt.Sprintf("Upstream returned HTTP %d (no tokens billed)", upstreamResp.StatusCode)
 	}
 
 	ev := p.engine.RecordTurn(fuses.TurnRecordInput{
@@ -760,7 +775,8 @@ func (p *Proxy) streamProviderPassthrough(w http.ResponseWriter, upstreamResp *h
 		ToolName:         firstToolName,
 		ToolArgs:         firstToolArgs,
 		Kind:             "llm_response",
-		Status:           "streamed",
+		Status:           turnStatus,
+		Message:          turnMsg,
 	})
 	for _, tc := range sum.ToolCalls {
 		if tc.Name != "" {
@@ -896,7 +912,7 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 		promptTok = respParsed.Usage.InputTokens
 		compTok = respParsed.Usage.OutputTokens
 		costUSD = pricing.EstimateCostUSD(modelUsed, promptTok, compTok)
-	} else {
+	} else if upstreamResp.StatusCode >= 200 && upstreamResp.StatusCode < 300 {
 		promptTok, compTok, costUSD = pricing.EstimateFallback(modelUsed, len(forwardBody), len(respBytes))
 	}
 
@@ -907,6 +923,13 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 			firstToolArgs = policy.CanonicalizeJSON(string(b.Input))
 			break
 		}
+	}
+
+	turnStatus := "ok"
+	turnMsg := ""
+	if upstreamResp.StatusCode >= 400 {
+		turnStatus = fmt.Sprintf("http_%d", upstreamResp.StatusCode)
+		turnMsg = fmt.Sprintf("Upstream returned HTTP %d (no tokens billed)", upstreamResp.StatusCode)
 	}
 
 	ev := p.engine.RecordTurn(fuses.TurnRecordInput{
@@ -921,7 +944,8 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 		ToolName:         firstToolName,
 		ToolArgs:         firstToolArgs,
 		Kind:             "llm_response",
-		Status:           "ok",
+		Status:           turnStatus,
+		Message:          turnMsg,
 	})
 
 	editedBody := respBytes

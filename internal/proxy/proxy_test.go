@@ -206,6 +206,45 @@ func TestProxyMCPBlocksDestructiveSQLBeforeUpstream(t *testing.T) {
 	}
 }
 
+func TestProxyUpstream401RecordsZeroSpend(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"message":"You didn't provide an API key.","type":"invalid_request_error"}}`))
+	}))
+	defer upstream.Close()
+
+	p, err := proxy.New(proxy.Config{
+		UpstreamURL: upstream.URL,
+		Policy:      policy.DefaultPolicy(),
+	})
+	if err != nil {
+		t.Fatalf("proxy.New: %v", err)
+	}
+	defer p.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Hello Fusebox"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Fusebox-Run-Id", "run-401-zero-cost")
+	req.Header.Set("X-Fusebox-Agent", "quickstart-agent@v1")
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 passthrough, got %d", rec.Code)
+	}
+	snap, ok := p.Engine().GetRun("run-401-zero-cost")
+	if !ok {
+		t.Fatalf("expected run snapshot to exist")
+	}
+	if snap.SpentUSD != 0 {
+		t.Fatalf("expected $0.00 spend for upstream 401 error, got %v", snap.SpentUSD)
+	}
+	if len(snap.Events) == 0 || snap.Events[len(snap.Events)-1].Status != "http_401" {
+		t.Fatalf("expected last event status http_401, got %+v", snap.Events)
+	}
+}
+
 func BenchmarkProxyOverhead(b *testing.B) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
