@@ -46,6 +46,7 @@ type PreRequestInput struct {
 	RunID            string
 	Tenant           string
 	Agent            string
+	Env              string
 	Model            string
 	RawBody          string
 	HistoryToolCalls []ToolCallInput
@@ -69,6 +70,7 @@ type TurnRecordInput struct {
 	RunID            string
 	Tenant           string
 	Agent            string
+	Env              string
 	Model            string
 	PromptTokens     int
 	CompletionTokens int
@@ -375,6 +377,9 @@ func (e *Engine) CheckPreRequest(in PreRequestInput) (PreRequestDecision, *TripE
 
 	now := e.nowFn().UTC()
 	rs := e.getOrCreateRunLocked(in.RunID, in.Tenant, in.Agent, in.Model)
+	if in.Env != "" {
+		rs.summary.Env = in.Env
+	}
 	dec := PreRequestDecision{EffectiveModel: in.Model}
 
 	if e.globalKilled {
@@ -821,6 +826,9 @@ func (e *Engine) RecordTurn(in TurnRecordInput) TraceEvent {
 
 	now := e.nowFn().UTC()
 	rs := e.getOrCreateRunLocked(in.RunID, in.Tenant, in.Agent, in.Model)
+	if in.Env != "" {
+		rs.summary.Env = in.Env
+	}
 
 	rs.summary.Turns++
 	rs.summary.TotalTokens += in.PromptTokens + in.CompletionTokens
@@ -973,7 +981,11 @@ func (e *Engine) UpsertRunSnapshot(snap RunSummary) {
 		e.runs[snap.RunID] = rs
 	} else {
 		prevSpent = rs.summary.SpentUSD
+		prevEnv := rs.summary.Env
 		rs.summary = cloneRunSummary(snap)
+		if rs.summary.Env == "" && prevEnv != "" {
+			rs.summary.Env = prevEnv
+		}
 		rs.lastActive = e.nowFn().UTC()
 	}
 
@@ -995,6 +1007,62 @@ func (e *Engine) UpsertRunSnapshot(snap RunSummary) {
 			ts.agentSpend[snap.Agent] = roundUSD(ts.agentSpend[snap.Agent] + delta)
 		}
 	}
+}
+
+// DeleteRunsMatching deletes every run matching match, rebuilds per-tenant spend
+// aggregates from remaining runs so FinOpsSummary stays exact, and returns deleted run IDs.
+func (e *Engine) DeleteRunsMatching(match func(RunSummary) bool) []string {
+	if match == nil {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	var deleted []string
+	for id, rs := range e.runs {
+		if match(cloneRunSummary(rs.summary)) {
+			deleted = append(deleted, id)
+		}
+	}
+	if len(deleted) == 0 {
+		return nil
+	}
+	for _, id := range deleted {
+		delete(e.runs, id)
+	}
+	sort.Strings(deleted)
+
+	rebuilt := make(map[string]*tenantState)
+	for _, rs := range e.runs {
+		tenant := rs.summary.Tenant
+		if tenant == "" {
+			tenant = "default"
+		}
+		ts, ok := rebuilt[tenant]
+		if !ok {
+			ts = &tenantState{
+				models:     make(map[string]float64),
+				agentSpend: make(map[string]float64),
+			}
+			rebuilt[tenant] = ts
+		}
+		ts.spentUSD = roundUSD(ts.spentUSD + rs.summary.SpentUSD)
+		if rs.summary.Agent != "" {
+			ts.agentSpend[rs.summary.Agent] = roundUSD(ts.agentSpend[rs.summary.Agent] + rs.summary.SpentUSD)
+		}
+		eventSpendSum := 0.0
+		for _, ev := range rs.summary.Events {
+			if ev.CostUSD > 0 && ev.Model != "" {
+				ts.models[ev.Model] = roundUSD(ts.models[ev.Model] + ev.CostUSD)
+				eventSpendSum += ev.CostUSD
+			}
+		}
+		if eventSpendSum == 0 && rs.summary.SpentUSD > 0 && rs.summary.Model != "" {
+			ts.models[rs.summary.Model] = roundUSD(ts.models[rs.summary.Model] + rs.summary.SpentUSD)
+		}
+	}
+	e.tenants = rebuilt
+	return deleted
 }
 
 // GetRun returns a deep copy of a single run's state.

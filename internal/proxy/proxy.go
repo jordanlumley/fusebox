@@ -20,6 +20,7 @@ import (
 	"github.com/jordanlumley/fusebox/pkg/obs"
 	"github.com/jordanlumley/fusebox/pkg/policy"
 	"github.com/jordanlumley/fusebox/pkg/pricing"
+	"github.com/jordanlumley/fusebox/pkg/protocol"
 )
 
 // Config configures the Fusebox Data Plane proxy.
@@ -352,7 +353,7 @@ func (p *Proxy) postEventToCloud(payload CloudEventPayload) {
 // ServeHTTP implements http.Handler.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key, X-Fusebox-Run-Id, X-Fusebox-Tenant, X-Fusebox-Agent")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key, X-Fusebox-Run-Id, X-Fusebox-Tenant, X-Fusebox-Agent, X-Fusebox-Env")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
@@ -391,20 +392,21 @@ func (p *Proxy) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func extractHeaders(r *http.Request) (runID, tenant, agent string) {
-	runID = strings.TrimSpace(r.Header.Get("X-Fusebox-Run-Id"))
+func extractHeaders(r *http.Request) (runID, tenant, agent, env string) {
+	runID = strings.TrimSpace(r.Header.Get(protocol.HeaderRunID))
 	if runID == "" {
 		runID = "run-" + randomHex(6)
 	}
-	tenant = strings.TrimSpace(r.Header.Get("X-Fusebox-Tenant"))
+	tenant = strings.TrimSpace(r.Header.Get(protocol.HeaderTenant))
 	if tenant == "" {
 		tenant = "default"
 	}
-	agent = strings.TrimSpace(r.Header.Get("X-Fusebox-Agent"))
+	agent = strings.TrimSpace(r.Header.Get(protocol.HeaderAgent))
 	if agent == "" {
 		agent = "unnamed-agent"
 	}
-	return runID, tenant, agent
+	env = strings.TrimSpace(r.Header.Get(protocol.HeaderEnv))
+	return runID, tenant, agent, env
 }
 
 // -----------------------------------------------------------------------------
@@ -450,7 +452,7 @@ type openAIResponse struct {
 
 func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	runID, tenant, agent := extractHeaders(r)
+	runID, tenant, agent, env := extractHeaders(r)
 	w.Header().Set("X-Fusebox-Run-Id", runID)
 
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
@@ -480,6 +482,7 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		RunID:            runID,
 		Tenant:           tenant,
 		Agent:            agent,
+		Env:              env,
 		Model:            parsed.Model,
 		RawBody:          string(rawBody),
 		HistoryToolCalls: historyCalls,
@@ -516,7 +519,7 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 
 	// SSE Streaming Pass-Through Accounting
 	if strings.Contains(strings.ToLower(upstreamResp.Header.Get("Content-Type")), "text/event-stream") {
-		p.streamProviderPassthrough(w, upstreamResp, "openai", runID, tenant, agent, effectiveModel, len(forwardBody), start)
+		p.streamProviderPassthrough(w, upstreamResp, "openai", runID, tenant, agent, env, effectiveModel, len(forwardBody), start)
 		return
 	}
 
@@ -567,6 +570,7 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		RunID:            runID,
 		Tenant:           tenant,
 		Agent:            agent,
+		Env:              env,
 		Model:            modelUsed,
 		PromptTokens:     promptTok,
 		CompletionTokens: compTok,
@@ -725,7 +729,7 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(editedBody)
 }
 
-func (p *Proxy) streamProviderPassthrough(w http.ResponseWriter, upstreamResp *http.Response, provider, runID, tenant, agent, model string, reqBytes int, start time.Time) {
+func (p *Proxy) streamProviderPassthrough(w http.ResponseWriter, upstreamResp *http.Response, provider, runID, tenant, agent, env, model string, reqBytes int, start time.Time) {
 	p.metrics.IncCounter("fusebox_proxy_streaming_requests_total", map[string]string{"provider": provider}, 1)
 	var sum StreamSummary
 	if provider == "anthropic" {
@@ -767,6 +771,7 @@ func (p *Proxy) streamProviderPassthrough(w http.ResponseWriter, upstreamResp *h
 		RunID:            runID,
 		Tenant:           tenant,
 		Agent:            agent,
+		Env:              env,
 		Model:            model,
 		PromptTokens:     promptTok,
 		CompletionTokens: compTok,
@@ -822,7 +827,7 @@ type anthropicResponse struct {
 
 func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	runID, tenant, agent := extractHeaders(r)
+	runID, tenant, agent, env := extractHeaders(r)
 	w.Header().Set("X-Fusebox-Run-Id", runID)
 
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
@@ -854,6 +859,7 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 		RunID:            runID,
 		Tenant:           tenant,
 		Agent:            agent,
+		Env:              env,
 		Model:            parsed.Model,
 		RawBody:          string(rawBody),
 		HistoryToolCalls: historyCalls,
@@ -889,7 +895,7 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 	defer upstreamResp.Body.Close()
 
 	if strings.Contains(strings.ToLower(upstreamResp.Header.Get("Content-Type")), "text/event-stream") {
-		p.streamProviderPassthrough(w, upstreamResp, "anthropic", runID, tenant, agent, effectiveModel, len(forwardBody), start)
+		p.streamProviderPassthrough(w, upstreamResp, "anthropic", runID, tenant, agent, env, effectiveModel, len(forwardBody), start)
 		return
 	}
 
@@ -936,6 +942,7 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 		RunID:            runID,
 		Tenant:           tenant,
 		Agent:            agent,
+		Env:              env,
 		Model:            modelUsed,
 		PromptTokens:     promptTok,
 		CompletionTokens: compTok,
@@ -1080,7 +1087,7 @@ type mcpRequest struct {
 
 func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	runID, tenant, agent := extractHeaders(r)
+	runID, tenant, agent, env := extractHeaders(r)
 	w.Header().Set("X-Fusebox-Run-Id", runID)
 
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
@@ -1093,6 +1100,7 @@ func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 		RunID:   runID,
 		Tenant:  tenant,
 		Agent:   agent,
+		Env:     env,
 		Model:   "mcp",
 		RawBody: string(rawBody),
 	})
@@ -1232,6 +1240,7 @@ func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 		RunID:      runID,
 		Tenant:     tenant,
 		Agent:      agent,
+		Env:        env,
 		Model:      "mcp",
 		LatencyMs:  time.Since(start).Milliseconds(),
 		ToolName:   toolName,
@@ -1365,7 +1374,7 @@ func (p *Proxy) forwardUpstream(ctx context.Context, orig *http.Request, path st
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	for _, hdr := range []string{"Authorization", "x-api-key", "anthropic-version", "X-Fusebox-Run-Id", "X-Fusebox-Tenant", "X-Fusebox-Agent"} {
+	for _, hdr := range []string{"Authorization", "x-api-key", "anthropic-version", "X-Fusebox-Run-Id", "X-Fusebox-Tenant", "X-Fusebox-Agent", "X-Fusebox-Env"} {
 		if v := orig.Header.Get(hdr); v != "" {
 			req.Header.Set(hdr, v)
 		}

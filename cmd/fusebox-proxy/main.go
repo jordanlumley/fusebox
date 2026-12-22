@@ -20,6 +20,10 @@ import (
 var version = "dev"
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "demo" {
+		os.Exit(runDemoCommand(os.Args[2:]))
+	}
+
 	port := flag.String("port", envOrDefault("PORT", "4100"), "HTTP listen port")
 	upstreamURL := flag.String("upstream", envOrDefault("UPSTREAM_URL", "https://api.openai.com"), "Upstream LLM or MCP base URL")
 	cloudURL := flag.String("cloud", envOrDefault("CLOUD_URL", ""), "Optional control plane URL for live policy sync and remote approvals")

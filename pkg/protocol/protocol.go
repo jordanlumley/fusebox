@@ -163,6 +163,7 @@ type RunSummary struct {
 	RunID             string       `json:"run_id"`
 	Tenant            string       `json:"tenant"`
 	Agent             string       `json:"agent"`
+	Env               string       `json:"env,omitempty"`
 	Model             string       `json:"model"`
 	Status            string       `json:"status"` // "closed" | "hold" | "tripped" | "completed"
 	Turns             int          `json:"turns"`
