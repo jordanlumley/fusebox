@@ -942,22 +942,24 @@ func TestProxyApprovalTimeoutCancelAndDenyNeverLeaveHold(t *testing.T) {
 			deadline := time.Now().Add(1 * time.Second)
 			var run protocol.RunSummary
 			var ok bool
+			foundResolved := false
 			for time.Now().Before(deadline) {
 				run, ok = p.Engine().GetRun(tc.runID)
 				if ok && run.Status == "tripped" {
-					break
+					for _, ev := range run.Events {
+						if ev.Kind == "approval_resolved" && ev.Status == tc.wantEvent {
+							foundResolved = true
+							break
+						}
+					}
+					if foundResolved {
+						break
+					}
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
 			if !ok || run.Status != "tripped" {
 				t.Fatalf("expected run %s status=tripped (never stuck in hold), got %+v", tc.runID, run)
-			}
-			foundResolved := false
-			for _, ev := range run.Events {
-				if ev.Kind == "approval_resolved" && ev.Status == tc.wantEvent {
-					foundResolved = true
-					break
-				}
 			}
 			if !foundResolved {
 				t.Fatalf("expected approval_resolved event with status=%q for %s, got %+v", tc.wantEvent, tc.runID, run.Events)

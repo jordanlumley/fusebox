@@ -8,9 +8,24 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/jordanlumley/fusebox/pkg/protocol"
 )
+
+var compiledRegexCache sync.Map // map[string]*regexp.Regexp
+
+func compileCachedRegexp(pattern string) (*regexp.Regexp, error) {
+	if cached, ok := compiledRegexCache.Load(pattern); ok {
+		return cached.(*regexp.Regexp), nil
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	compiledRegexCache.Store(pattern, re)
+	return re, nil
+}
 
 // Type aliases onto pkg/protocol so policy types have a single source of truth.
 type (
@@ -307,12 +322,12 @@ func MatchToolName(r ToolRule, toolName string) bool {
 		return true
 	}
 	if len(r.Match) > 2 && strings.HasPrefix(r.Match, "/") && strings.HasSuffix(r.Match, "/") {
-		if re, err := regexp.Compile(r.Match[1 : len(r.Match)-1]); err == nil {
+		if re, err := compileCachedRegexp(r.Match[1 : len(r.Match)-1]); err == nil {
 			return re.MatchString(toolName)
 		}
 	}
 	if strings.HasPrefix(r.Match, "^") || strings.HasPrefix(r.Match, "(?") {
-		if re, err := regexp.Compile(r.Match); err == nil {
+		if re, err := compileCachedRegexp(r.Match); err == nil {
 			return re.MatchString(toolName)
 		}
 	}
@@ -336,7 +351,7 @@ func EvaluateToolCall(p Policy, toolName string, argsJSON string) (string, *Tool
 			continue
 		}
 		if rule.WhenArgsMatch != "" {
-			re, err := regexp.Compile(rule.WhenArgsMatch)
+			re, err := compileCachedRegexp(rule.WhenArgsMatch)
 			if err != nil {
 				continue
 			}

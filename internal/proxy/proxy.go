@@ -18,6 +18,7 @@ import (
 
 	"github.com/jordanlumley/fusebox/pkg/audit"
 	"github.com/jordanlumley/fusebox/pkg/fuses"
+	"github.com/jordanlumley/fusebox/pkg/llmwire"
 	"github.com/jordanlumley/fusebox/pkg/obs"
 	"github.com/jordanlumley/fusebox/pkg/policy"
 	"github.com/jordanlumley/fusebox/pkg/pricing"
@@ -63,7 +64,7 @@ type ApprovalDecision struct {
 
 // CloudEventPayload is posted by the proxy to Control Plane /api/v1/internal/events.
 type CloudEventPayload struct {
-	Run   fuses.RunSummary `json:"run"`
+	Run   fuses.RunSummary  `json:"run"`
 	Event *fuses.TraceEvent `json:"event,omitempty"`
 }
 
@@ -510,42 +511,13 @@ func extractHeaders(r *http.Request) (runID, tenant, agent, env string) {
 // OpenAI /v1/chat/completions
 // -----------------------------------------------------------------------------
 
-type openAIRequest struct {
-	Model    string          `json:"model"`
-	Stream   bool            `json:"stream"`
-	Messages []openAIMessage `json:"messages"`
-}
-
-type openAIMessage struct {
-	Role      string           `json:"role"`
-	Content   any              `json:"content"`
-	ToolCalls []openAIToolCall `json:"tool_calls"`
-}
-
-type openAIToolCall struct {
-	ID       string `json:"id"`
-	Type     string `json:"type"`
-	Function struct {
-		Name      string `json:"name"`
-		Arguments string `json:"arguments"`
-	} `json:"function"`
-}
-
-type openAIUsage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
-}
-
-type openAIResponse struct {
-	ID      string `json:"id"`
-	Model   string `json:"model"`
-	Choices []struct {
-		Index   int           `json:"index"`
-		Message openAIMessage `json:"message"`
-	} `json:"choices"`
-	Usage *openAIUsage `json:"usage"`
-}
+type (
+	openAIRequest  = llmwire.OpenAIRequest
+	openAIMessage  = llmwire.OpenAIMessage
+	openAIToolCall = llmwire.OpenAIToolCall
+	openAIUsage    = llmwire.OpenAIUsage
+	openAIResponse = llmwire.OpenAIResponse
+)
 
 func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
@@ -809,38 +781,13 @@ func (p *Proxy) streamProviderPassthrough(ctx context.Context, w http.ResponseWr
 // Anthropic /v1/messages
 // -----------------------------------------------------------------------------
 
-type anthropicRequest struct {
-	Model    string             `json:"model"`
-	Stream   bool               `json:"stream"`
-	Messages []anthropicMessage `json:"messages"`
-}
-
-type anthropicMessage struct {
-	Role    string          `json:"role"`
-	Content json.RawMessage `json:"content"`
-}
-
-type anthropicContentBlock struct {
-	Type  string          `json:"type"`
-	ID    string          `json:"id,omitempty"`
-	Name  string          `json:"name,omitempty"`
-	Input json.RawMessage `json:"input,omitempty"`
-	Text  string          `json:"text,omitempty"`
-}
-
-type anthropicUsage struct {
-	InputTokens              int `json:"input_tokens"`
-	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-	OutputTokens             int `json:"output_tokens"`
-}
-
-type anthropicResponse struct {
-	ID      string                  `json:"id"`
-	Model   string                  `json:"model"`
-	Content []anthropicContentBlock `json:"content"`
-	Usage   *anthropicUsage         `json:"usage"`
-}
+type (
+	anthropicRequest      = llmwire.AnthropicRequest
+	anthropicMessage      = llmwire.AnthropicMessage
+	anthropicContentBlock = llmwire.AnthropicContentBlock
+	anthropicUsage        = llmwire.AnthropicUsage
+	anthropicResponse     = llmwire.AnthropicResponse
+)
 
 func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
@@ -1019,15 +966,7 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 // MCP JSON-RPC 2.0 /mcp
 // -----------------------------------------------------------------------------
 
-type mcpRequest struct {
-	JSONRPC string `json:"jsonrpc"`
-	ID      any    `json:"id"`
-	Method  string `json:"method"`
-	Params  struct {
-		Name      string          `json:"name"`
-		Arguments json.RawMessage `json:"arguments"`
-	} `json:"params"`
-}
+type mcpRequest = llmwire.MCPRequest
 
 func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
@@ -1467,99 +1406,19 @@ func (p *Proxy) forwardUpstream(ctx context.Context, orig *http.Request, path st
 }
 
 func rewriteTopLevelModel(raw []byte, newModel string) ([]byte, bool) {
-	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil, false
-	}
-	m["model"] = newModel
-	out, err := json.Marshal(m)
-	if err != nil {
-		return nil, false
-	}
-	return out, true
+	return llmwire.RewriteTopLevelModel(raw, newModel)
 }
 
 func rewriteOpenAIToolCallArgs(raw []byte, choiceIdx, toolIdx int, newArgsJSON string) ([]byte, bool) {
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, false
-	}
-	choices, ok := doc["choices"].([]any)
-	if !ok || choiceIdx < 0 || choiceIdx >= len(choices) {
-		return nil, false
-	}
-	chMap, ok := choices[choiceIdx].(map[string]any)
-	if !ok {
-		return nil, false
-	}
-	msgMap, ok := chMap["message"].(map[string]any)
-	if !ok {
-		return nil, false
-	}
-	tcs, ok := msgMap["tool_calls"].([]any)
-	if !ok || toolIdx < 0 || toolIdx >= len(tcs) {
-		return nil, false
-	}
-	tcMap, ok := tcs[toolIdx].(map[string]any)
-	if !ok {
-		return nil, false
-	}
-	fnMap, ok := tcMap["function"].(map[string]any)
-	if !ok {
-		return nil, false
-	}
-	fnMap["arguments"] = newArgsJSON
-	out, err := json.Marshal(doc)
-	if err != nil {
-		return nil, false
-	}
-	return out, true
+	return llmwire.RewriteOpenAIToolCallArgs(raw, choiceIdx, toolIdx, newArgsJSON)
 }
 
 func rewriteAnthropicToolUseInput(raw []byte, blockIdx int, newArgsJSON string) ([]byte, bool) {
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, false
-	}
-	content, ok := doc["content"].([]any)
-	if !ok || blockIdx < 0 || blockIdx >= len(content) {
-		return nil, false
-	}
-	blk, ok := content[blockIdx].(map[string]any)
-	if !ok {
-		return nil, false
-	}
-	var newInput any
-	if err := json.Unmarshal([]byte(newArgsJSON), &newInput); err != nil {
-		return nil, false
-	}
-	blk["input"] = newInput
-	out, err := json.Marshal(doc)
-	if err != nil {
-		return nil, false
-	}
-	return out, true
+	return llmwire.RewriteAnthropicToolUseInput(raw, blockIdx, newArgsJSON)
 }
 
 func rewriteMCPArguments(raw []byte, newArgsJSON string) ([]byte, bool) {
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, false
-	}
-	params, ok := doc["params"].(map[string]any)
-	if !ok {
-		return nil, false
-	}
-	var newArgs any
-	if err := json.Unmarshal([]byte(newArgsJSON), &newArgs); err != nil {
-		return nil, false
-	}
-	params["arguments"] = newArgs
-	out, err := json.Marshal(doc)
-	if err != nil {
-		return nil, false
-	}
-	return out, true
+	return llmwire.RewriteMCPArguments(raw, newArgsJSON)
 }
 
 func formatApprovalMessage(prefix string, dec ApprovalDecision) string {
@@ -1574,21 +1433,11 @@ func formatApprovalMessage(prefix string, dec ApprovalDecision) string {
 }
 
 func copyUpstreamHeaders(w http.ResponseWriter, src http.Header) {
-	for _, h := range []string{"X-Request-Id", "Openai-Organization", "Anthropic-Organization-Id"} {
-		if v := src.Get(h); v != "" {
-			w.Header().Set(h, v)
-		}
-	}
-	w.Header().Del("Content-Encoding")
-	w.Header().Del("Content-Length")
+	llmwire.CopyUpstreamHeaders(w, src)
 }
 
 func writeTripError(w http.ResponseWriter, trip *fuses.TripError) {
-	status := trip.HTTPStatus
-	if status == 0 {
-		status = http.StatusForbidden
-	}
-	writeJSON(w, status, map[string]any{"error": trip})
+	llmwire.WriteTripError(w, trip)
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
