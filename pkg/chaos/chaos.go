@@ -123,7 +123,7 @@ func handleMockOpenAI(w http.ResponseWriter, r *http.Request) {
 		toolArgs := `{"env":"prod","service":"billing"}`
 		if assistantTurns%2 == 1 {
 			toolName = "apply_patch"
-			toolArgs = fmt.Sprintf(`{"env":"prod","service":"billing","attempt":%d}`, turnIdx)
+			toolArgs = `{"env":"prod","service":"billing","patch":"revert_rate_limit"}`
 		}
 		resp = map[string]any{
 			"id":     fmt.Sprintf("chatcmpl-osc-%d", turnIdx),

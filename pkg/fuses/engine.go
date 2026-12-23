@@ -129,7 +129,7 @@ type Engine struct {
 const toolRingCapacity = 32
 
 var (
-	reOpenAIKey  = regexp.MustCompile(`\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b`)
+	reOpenAIKey  = regexp.MustCompile(`\bsk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,})\b`)
 	reStripeKey  = regexp.MustCompile(`\b(?:sk|rk)[_-](?:live|test)[_-][A-Za-z0-9]{12,}\b`)
 	reAWSKey     = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
 	reGitHubKey  = regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{12,}\b`)
@@ -228,6 +228,27 @@ func (e *Engine) IsGlobalKilled() bool {
 	return e.globalKilled
 }
 
+func looksLikeOpenAIKey(token string) bool {
+	if strings.HasPrefix(token, "sk-proj-") || strings.HasPrefix(token, "sk-svcacct-") || strings.HasPrefix(token, "sk-admin-") {
+		return true
+	}
+	body := strings.TrimPrefix(token, "sk-")
+	hasLetter := false
+	hasUpperOrDigit := false
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if c >= 'a' && c <= 'z' {
+			hasLetter = true
+		} else if c >= 'A' && c <= 'Z' {
+			hasLetter = true
+			hasUpperOrDigit = true
+		} else if c >= '0' && c <= '9' {
+			hasUpperOrDigit = true
+		}
+	}
+	return hasLetter && hasUpperOrDigit
+}
+
 // ScanSecrets inspects outbound text for credential and private key leaks.
 func ScanSecrets(text string) (bool, string) {
 	if text == "" {
@@ -245,8 +266,10 @@ func ScanSecrets(text string) (bool, string) {
 	if reGitHubKey.MatchString(text) {
 		return true, "github_token"
 	}
-	if reOpenAIKey.MatchString(text) {
-		return true, "openai_api_key"
+	for _, m := range reOpenAIKey.FindAllString(text, -1) {
+		if looksLikeOpenAIKey(m) {
+			return true, "openai_api_key"
+		}
 	}
 	return false, ""
 }
@@ -260,7 +283,12 @@ func RedactSensitive(text string) string {
 	out = reAWSKey.ReplaceAllString(out, "[REDACTED:AWS_KEY]")
 	out = reStripeKey.ReplaceAllString(out, "[REDACTED:STRIPE_KEY]")
 	out = reGitHubKey.ReplaceAllString(out, "[REDACTED:GITHUB_TOKEN]")
-	out = reOpenAIKey.ReplaceAllString(out, "[REDACTED:OPENAI_KEY]")
+	out = reOpenAIKey.ReplaceAllStringFunc(out, func(m string) string {
+		if looksLikeOpenAIKey(m) {
+			return "[REDACTED:OPENAI_KEY]"
+		}
+		return m
+	})
 	out = reSSN.ReplaceAllString(out, "[REDACTED:SSN]")
 	return out
 }
@@ -325,6 +353,7 @@ func (e *Engine) appendEventLocked(rs *runState, ev TraceEvent, auditKind, audit
 	}
 	if e.policy.DLP.RedactPIIInLogs {
 		ev.Message = RedactSensitive(ev.Message)
+		ev.ToolArgs = RedactSensitive(ev.ToolArgs)
 		ev.ToolOutput = RedactSensitive(ev.ToolOutput)
 	}
 
@@ -726,7 +755,13 @@ func (e *Engine) recordAndCheckLoopLocked(rs *runState, toolName, argsJSON strin
 	if cfg.DetectOscillation && len(rs.toolRing) >= 4 {
 		n := len(rs.toolRing)
 		e0, e1, e2, e3 := rs.toolRing[n-4], rs.toolRing[n-3], rs.toolRing[n-2], rs.toolRing[n-1]
-		if e0.toolName == e2.toolName && e1.toolName == e3.toolName && e0.toolName != e1.toolName {
+		simThreshold := cfg.SimilarityThreshold
+		if simThreshold <= 0 {
+			simThreshold = 0.85
+		}
+		pair02Similar := e0.argsHash == e2.argsHash || jaccardSimilarity(e0.tokens, e2.tokens) >= simThreshold
+		pair13Similar := e1.argsHash == e3.argsHash || jaccardSimilarity(e1.tokens, e3.tokens) >= simThreshold
+		if e0.toolName == e2.toolName && e1.toolName == e3.toolName && e0.toolName != e1.toolName && pair02Similar && pair13Similar {
 			pair := e2.toolName + " <-> " + e3.toolName
 			msg := fmt.Sprintf("Detected oscillation cycle (%s) across 4 turns — circuit tripped", pair)
 			trip := &TripError{

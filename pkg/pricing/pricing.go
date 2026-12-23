@@ -34,7 +34,32 @@ var defaultFallbackPrice = ModelPrice{
 	OutputPer1MUSD: 8.00,
 }
 
-// Lookup finds pricing for a model name, normalizing dated suffixes and provider prefixes.
+var localModelFamilies = []string{
+	"llama",
+	"qwen",
+	"mistral",
+	"deepseek",
+	"phi",
+	"gemma",
+	"codellama",
+	"nomic-embed",
+	"mixtral",
+}
+
+func isLocalTaggedModel(norm string) bool {
+	if !strings.Contains(norm, ":") {
+		return false
+	}
+	for _, fam := range localModelFamilies {
+		if strings.HasPrefix(norm, fam) {
+			return true
+		}
+	}
+	return false
+}
+
+// Lookup finds pricing for a model name, normalizing dated suffixes, Bedrock/OpenRouter/fine-tune
+// conventions, and local Ollama tags.
 func Lookup(model string) ModelPrice {
 	norm := strings.ToLower(strings.TrimSpace(model))
 	if norm == "" {
@@ -43,19 +68,53 @@ func Lookup(model string) ModelPrice {
 	if p, ok := Catalog[norm]; ok {
 		return p
 	}
-	if idx := strings.LastIndexByte(norm, '/'); idx != -1 && idx < len(norm)-1 {
-		base := norm[idx+1:]
-		if strings.HasPrefix(norm, "ollama/") {
-			return ModelPrice{Provider: "ollama", InputPer1MUSD: 0, OutputPer1MUSD: 0}
-		}
-		if p, ok := Catalog[base]; ok {
-			return p
-		}
-		norm = base
-	}
-	if strings.Contains(norm, ":") {
+	if strings.HasPrefix(norm, "ollama/") {
 		return ModelPrice{Provider: "ollama", InputPer1MUSD: 0, OutputPer1MUSD: 0}
 	}
+
+	hasSlash := false
+	if idx := strings.LastIndexByte(norm, '/'); idx != -1 && idx < len(norm)-1 {
+		hasSlash = true
+		norm = norm[idx+1:]
+		if p, ok := Catalog[norm]; ok {
+			return p
+		}
+	}
+
+	// OpenAI fine-tuned models: ft:<base-model>:<org>:<suffix>:<id>
+	if strings.HasPrefix(norm, "ft:") {
+		parts := strings.SplitN(norm, ":", 3)
+		if len(parts) >= 2 && parts[1] != "" {
+			norm = parts[1]
+		}
+	}
+
+	// Bare local model families with :tag (e.g. llama3.3:70b, qwen2.5:14b) are billed at $0.00.
+	if !hasSlash && isLocalTaggedModel(norm) {
+		return ModelPrice{Provider: "ollama", InputPer1MUSD: 0, OutputPer1MUSD: 0}
+	}
+
+	// Strip AWS Bedrock provider/region prefixes (e.g. anthropic., us.anthropic., eu.anthropic.).
+	for _, prov := range []string{"anthropic.", "openai.", "google."} {
+		if strings.HasPrefix(norm, prov) {
+			norm = norm[len(prov):]
+			break
+		}
+		if idx := strings.Index(norm, "."+prov); idx != -1 {
+			norm = norm[idx+1+len(prov):]
+			break
+		}
+	}
+
+	// Strip trailing tags like Bedrock :0 or OpenRouter :extended / :nitro.
+	if idx := strings.IndexByte(norm, ':'); idx != -1 {
+		norm = norm[:idx]
+	}
+
+	if p, ok := Catalog[norm]; ok {
+		return p
+	}
+
 	bestKey := ""
 	var bestPrice ModelPrice
 	for k, p := range Catalog {

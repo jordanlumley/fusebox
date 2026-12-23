@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -25,16 +26,19 @@ import (
 
 // Config configures the Fusebox Data Plane proxy.
 type Config struct {
-	UpstreamURL     string
-	CloudURL        string
-	APIKey          string // Optional Bearer key (proxy:ingest) sent to fusebox-cloud
-	Policy          policy.Policy
-	AuditFile       string
-	ApprovalTimeout time.Duration
-	HTTPClient      *http.Client
-	Logger          *slog.Logger
-	Metrics         *obs.Registry
-	SyncEvents      bool // If true, sends cloud event updates synchronously (useful in deterministic tests)
+	UpstreamURL       string
+	CloudURL          string
+	APIKey            string // Optional Bearer key (proxy:ingest) sent to fusebox-cloud
+	ProxyID           string // Optional stable proxy identifier (defaults to per-process ID)
+	Policy            policy.Policy
+	AuditFile         string
+	ApprovalTimeout   time.Duration
+	PolicyBackoffBase time.Duration // Optional initial backoff for policy-stream retries (defaults to 1s)
+	PolicyBackoffMax  time.Duration // Optional max backoff for policy-stream retries (defaults to 30s)
+	HTTPClient        *http.Client
+	Logger            *slog.Logger
+	Metrics           *obs.Registry
+	SyncEvents        bool // If true, sends cloud event updates synchronously (useful in deterministic tests)
 }
 
 // ApprovalRequest is registered with the Control Plane (or local broker) when a tool requires approval.
@@ -64,14 +68,12 @@ type CloudEventPayload struct {
 }
 
 // PolicySyncPayload mirrors GET /api/v1/internal/policy and policy-stream SSE updates.
-type PolicySyncPayload struct {
-	Type         string         `json:"type,omitempty"` // "policy" | "kill_switch" | "kill_run" | "reset_run"
-	Version      int            `json:"version,omitempty"`
-	Policy       *policy.Policy `json:"policy,omitempty"`
-	GlobalKilled *bool          `json:"global_killed,omitempty"`
-	RunID        string         `json:"run_id,omitempty"`
-	Reason       string         `json:"reason,omitempty"`
-}
+type PolicySyncPayload = protocol.PolicySyncPayload
+
+var (
+	processProxyID   = "proxy-" + randomHex(6)
+	errCloudApproval = errors.New("cloud approval error")
+)
 
 type localApprovalEntry struct {
 	req ApprovalRequest
@@ -80,13 +82,16 @@ type localApprovalEntry struct {
 
 // Proxy is the zero-dependency Fusebox Data Plane HTTP server.
 type Proxy struct {
-	cfg         Config
-	engine      *fuses.Engine
-	logger      *slog.Logger
-	metrics     *obs.Registry
-	client      *http.Client
-	cloudClient *http.Client
-	mux         *http.ServeMux
+	cfg               Config
+	proxyID           string
+	policyBackoffBase time.Duration
+	policyBackoffMax  time.Duration
+	engine            *fuses.Engine
+	logger            *slog.Logger
+	metrics           *obs.Registry
+	client            *http.Client
+	cloudClient       *http.Client
+	mux               *http.ServeMux
 
 	eventCh chan CloudEventPayload
 	stopCh  chan struct{}
@@ -143,17 +148,36 @@ func New(cfg Config) (*Proxy, error) {
 		metrics = obs.NewRegistry()
 	}
 
+	proxyID := strings.TrimSpace(cfg.ProxyID)
+	if proxyID == "" {
+		proxyID = processProxyID
+	}
+	backoffBase := cfg.PolicyBackoffBase
+	if backoffBase <= 0 {
+		backoffBase = 1 * time.Second
+	}
+	backoffMax := cfg.PolicyBackoffMax
+	if backoffMax <= 0 {
+		backoffMax = 30 * time.Second
+	}
+	if backoffMax < backoffBase {
+		backoffMax = backoffBase
+	}
+
 	p := &Proxy{
-		cfg:            cfg,
-		engine:         fuses.NewEngine(cfg.Policy, ledger),
-		logger:         logger,
-		metrics:        metrics,
-		client:         httpClient,
-		cloudClient:    cloudClient,
-		mux:            http.NewServeMux(),
-		eventCh:        make(chan CloudEventPayload, 256),
-		stopCh:         make(chan struct{}),
-		localApprovals: make(map[string]*localApprovalEntry),
+		cfg:               cfg,
+		proxyID:           proxyID,
+		policyBackoffBase: backoffBase,
+		policyBackoffMax:  backoffMax,
+		engine:            fuses.NewEngine(cfg.Policy, ledger),
+		logger:            logger,
+		metrics:           metrics,
+		client:            httpClient,
+		cloudClient:       cloudClient,
+		mux:               http.NewServeMux(),
+		eventCh:           make(chan CloudEventPayload, 256),
+		stopCh:            make(chan struct{}),
+		localApprovals:    make(map[string]*localApprovalEntry),
 	}
 	p.registerRoutes()
 
@@ -167,6 +191,11 @@ func New(cfg Config) (*Proxy, error) {
 // Engine exposes the underlying 3-fuse circuit-breaker engine.
 func (p *Proxy) Engine() *fuses.Engine {
 	return p.engine
+}
+
+// ProxyID returns the stable per-process identifier sent to Fusebox Cloud.
+func (p *Proxy) ProxyID() string {
+	return p.proxyID
 }
 
 // Close shuts down background workers.
@@ -202,12 +231,17 @@ func (p *Proxy) pullPolicyOnce(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	req.Header.Set(protocol.HeaderProxyID, p.proxyID)
 	p.attachCloudAuth(req)
 	resp, err := p.cloudClient.Do(req)
 	if err != nil {
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		p.logger.Error("policy pull authentication failed; check --api-key / FUSEBOX_API_KEY", "status", resp.StatusCode, "cloud_url", p.cfg.CloudURL)
+		return
+	}
 	if resp.StatusCode != http.StatusOK {
 		return
 	}
@@ -219,6 +253,36 @@ func (p *Proxy) pullPolicyOnce(ctx context.Context) {
 
 func (p *Proxy) policyStreamLoop(ctx context.Context) {
 	streamClient := &http.Client{Timeout: 0} // no timeout for long-lived SSE
+	backoff := p.policyBackoffBase
+	if backoff <= 0 {
+		backoff = 1 * time.Second
+	}
+	maxBackoff := p.policyBackoffMax
+	if maxBackoff <= 0 {
+		maxBackoff = 30 * time.Second
+	}
+
+	sleepBackoff := func(d time.Duration) bool {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-p.stopCh:
+			return false
+		case <-timer.C:
+			return true
+		}
+	}
+
+	nextBackoff := func(cur time.Duration) time.Duration {
+		next := cur * 2
+		if next > maxBackoff {
+			return maxBackoff
+		}
+		return next
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -230,23 +294,48 @@ func (p *Proxy) policyStreamLoop(ctx context.Context) {
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.cfg.CloudURL+"/api/v1/internal/policy-stream", nil)
 		if err != nil {
-			time.Sleep(500 * time.Millisecond)
+			if !sleepBackoff(backoff) {
+				return
+			}
+			backoff = nextBackoff(backoff)
 			continue
 		}
 		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set(protocol.HeaderProxyID, p.proxyID)
 		p.attachCloudAuth(req)
 		resp, err := streamClient.Do(req)
 		if err != nil {
-			select {
-			case <-ctx.Done():
+			p.logger.Warn("policy stream connection failed", "cloud_url", p.cfg.CloudURL, "error", err.Error(), "retry_in", backoff.String())
+			if !sleepBackoff(backoff) {
 				return
-			case <-p.stopCh:
-				return
-			case <-time.After(500 * time.Millisecond):
 			}
+			backoff = nextBackoff(backoff)
 			continue
 		}
 
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			p.logger.Error("policy stream authentication failed; check --api-key / FUSEBOX_API_KEY", "status", resp.StatusCode, "cloud_url", p.cfg.CloudURL, "retry_in", backoff.String())
+			if !sleepBackoff(backoff) {
+				return
+			}
+			backoff = nextBackoff(backoff)
+			continue
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			p.logger.Warn("policy stream returned non-200 status", "status", resp.StatusCode, "cloud_url", p.cfg.CloudURL, "retry_in", backoff.String())
+			if !sleepBackoff(backoff) {
+				return
+			}
+			backoff = nextBackoff(backoff)
+			continue
+		}
+
+		sawData := false
 		scanner := bufio.NewScanner(resp.Body)
 		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		for scanner.Scan() {
@@ -256,6 +345,8 @@ func (p *Proxy) policyStreamLoop(ctx context.Context) {
 				if raw == "" {
 					continue
 				}
+				sawData = true
+				backoff = p.policyBackoffBase
 				var payload PolicySyncPayload
 				if err := json.Unmarshal([]byte(raw), &payload); err == nil {
 					p.applySyncPayload(payload)
@@ -264,12 +355,13 @@ func (p *Proxy) policyStreamLoop(ctx context.Context) {
 		}
 		resp.Body.Close()
 
-		select {
-		case <-ctx.Done():
+		wait := 300 * time.Millisecond
+		if !sawData {
+			wait = backoff
+			backoff = nextBackoff(backoff)
+		}
+		if !sleepBackoff(wait) {
 			return
-		case <-p.stopCh:
-			return
-		case <-time.After(300 * time.Millisecond):
 		}
 	}
 }
@@ -288,12 +380,17 @@ func (p *Proxy) applySyncPayload(payload PolicySyncPayload) {
 		if payload.GlobalKilled != nil {
 			p.engine.SetGlobalKilled(*payload.GlobalKilled)
 		}
+	case "capabilities":
+		p.engine.SetCapabilities(payload.Capabilities)
 	default:
 		if payload.Policy != nil {
 			p.engine.UpdatePolicy(*payload.Policy, payload.Version)
 		}
 		if payload.GlobalKilled != nil {
 			p.engine.SetGlobalKilled(*payload.GlobalKilled)
+		}
+		if len(payload.Capabilities) > 0 {
+			p.engine.SetCapabilities(payload.Capabilities)
 		}
 	}
 }
@@ -353,7 +450,7 @@ func (p *Proxy) postEventToCloud(payload CloudEventPayload) {
 // ServeHTTP implements http.Handler.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key, X-Fusebox-Run-Id, X-Fusebox-Tenant, X-Fusebox-Agent, X-Fusebox-Env")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, X-Fusebox-Run-Id, X-Fusebox-Tenant, X-Fusebox-Agent, X-Fusebox-Env")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
@@ -517,9 +614,9 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	}
 	defer upstreamResp.Body.Close()
 
-	// SSE Streaming Pass-Through Accounting
+	// SSE Streaming Pass-Through Accounting & Tool-Call Enforcement
 	if strings.Contains(strings.ToLower(upstreamResp.Header.Get("Content-Type")), "text/event-stream") {
-		p.streamProviderPassthrough(w, upstreamResp, "openai", runID, tenant, agent, env, effectiveModel, len(forwardBody), start)
+		p.streamProviderPassthrough(r.Context(), w, upstreamResp, "openai", runID, tenant, agent, env, effectiveModel, len(forwardBody), start)
 		return
 	}
 
@@ -599,121 +696,16 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if tDec.Action == "require_approval" {
-				// Push the hold state immediately so the Control Plane UI shows the run in HOLD.
-				p.emitRunToCloud(runID, nil)
-
-				ruleName := ""
-				reason := "Requires operator approval"
-				if tDec.Rule != nil {
-					ruleName = tDec.Rule.Name
-					reason = tDec.Rule.Reason
-				}
-
-				approvalDec, err := p.requestAndWaitApproval(r.Context(), ApprovalRequest{
-					ID:           "apr-" + randomHex(6),
-					RunID:        runID,
-					Tenant:       tenant,
-					Agent:        agent,
-					RuleName:     ruleName,
-					ToolName:     tc.Function.Name,
-					OriginalArgs: policy.CanonicalizeJSON(tc.Function.Arguments),
-					Reason:       reason,
-				})
-				if err != nil || approvalDec.Decision == "expired" {
-					tripErr := &fuses.TripError{
-						HTTPStatus: 403,
-						Code:       "fusebox_policy_denied",
-						Fuse:       "blast_radius",
-						RunID:      runID,
-						Rule:       ruleName,
-						Tool:       tc.Function.Name,
-						Message:    "Approval request timed out or was canceled",
-					}
-					p.engine.RecordEvent(runID, tenant, agent, fuses.TraceEvent{
-						Kind:     "approval_resolved",
-						Model:    modelUsed,
-						ToolName: tc.Function.Name,
-						Rule:     ruleName,
-						Status:   "expired",
-						Message:  tripErr.Message,
-					})
-					p.emitRunToCloud(runID, nil)
-					writeTripError(w, tripErr)
+				out := p.resolveToolApproval(r.Context(), runID, tenant, agent, modelUsed, tc.Function.Name, tc.Function.Arguments, tDec.Rule, false)
+				if !out.allowed {
+					writeTripError(w, out.trip)
 					return
 				}
-
-				switch approvalDec.Decision {
-				case "approve":
-					p.engine.SetRunStatus(runID, "closed")
-					p.engine.RecordEvent(runID, tenant, agent, fuses.TraceEvent{
-						Kind:     "approval_resolved",
-						Model:    modelUsed,
-						ToolName: tc.Function.Name,
-						ToolArgs: policy.CanonicalizeJSON(tc.Function.Arguments),
-						Rule:     ruleName,
-						Status:   "approved",
-						Message:  formatApprovalMessage("Approved", approvalDec),
-					})
-
-				case "approve_edited":
-					newArgs := policy.CanonicalizeJSON(approvalDec.EditedArgs)
-					if origAmt, ok1 := policy.ExtractNumericField(tc.Function.Arguments, "amount_usd"); ok1 {
-						if newAmt, ok2 := policy.ExtractNumericField(newArgs, "amount_usd"); ok2 && origAmt > newAmt {
-							p.engine.AddEstimatedSavings(runID, origAmt-newAmt)
-						}
-					}
-					if rewritten, ok := rewriteOpenAIToolCallArgs(editedBody, ci, ti, newArgs); ok {
+				if out.editedArgs != "" {
+					if rewritten, ok := rewriteOpenAIToolCallArgs(editedBody, ci, ti, out.editedArgs); ok {
 						editedBody = rewritten
 						bodyModified = true
 					}
-					p.engine.SetRunStatus(runID, "closed")
-					p.engine.RecordEvent(runID, tenant, agent, fuses.TraceEvent{
-						Kind:     "approval_resolved",
-						Model:    modelUsed,
-						ToolName: tc.Function.Name,
-						ToolArgs: newArgs,
-						Rule:     ruleName,
-						Status:   "approved_edited",
-						Message:  formatApprovalMessage("Approved with edited arguments", approvalDec),
-					})
-
-				case "kill_run":
-					p.engine.KillRun(runID, "Killed by operator during approval review")
-					p.emitRunToCloud(runID, nil)
-					writeTripError(w, &fuses.TripError{
-						HTTPStatus: 423,
-						Code:       "fusebox_circuit_killed",
-						Fuse:       "kill_switch",
-						RunID:      runID,
-						Message:    "Circuit manually tripped by operator",
-					})
-					return
-
-				default: // "deny"
-					if origAmt, ok := policy.ExtractNumericField(tc.Function.Arguments, "amount_usd"); ok && origAmt > 0 {
-						p.engine.AddEstimatedSavings(runID, origAmt)
-					}
-					p.engine.RecordEvent(runID, tenant, agent, fuses.TraceEvent{
-						Kind:     "approval_resolved",
-						Model:    modelUsed,
-						ToolName: tc.Function.Name,
-						ToolArgs: policy.CanonicalizeJSON(tc.Function.Arguments),
-						Rule:     ruleName,
-						Status:   "denied",
-						Message:  formatApprovalMessage("Denied by operator", approvalDec),
-					})
-					p.engine.SetRunStatus(runID, "tripped")
-					p.emitRunToCloud(runID, nil)
-					writeTripError(w, &fuses.TripError{
-						HTTPStatus: 403,
-						Code:       "fusebox_policy_denied",
-						Fuse:       "blast_radius",
-						RunID:      runID,
-						Rule:       ruleName,
-						Tool:       tc.Function.Name,
-						Message:    fmt.Sprintf("Tool call %s denied by operator (%s)", tc.Function.Name, ruleName),
-					})
-					return
 				}
 			}
 		}
@@ -729,13 +721,34 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(editedBody)
 }
 
-func (p *Proxy) streamProviderPassthrough(w http.ResponseWriter, upstreamResp *http.Response, provider, runID, tenant, agent, env, model string, reqBytes int, start time.Time) {
+func (p *Proxy) streamProviderPassthrough(ctx context.Context, w http.ResponseWriter, upstreamResp *http.Response, provider, runID, tenant, agent, env, model string, reqBytes int, start time.Time) {
 	p.metrics.IncCounter("fusebox_proxy_streaming_requests_total", map[string]string{"provider": provider}, 1)
+
+	gate := func(tc StreamToolCall) StreamToolCallDecision {
+		if tc.Name == "" {
+			return StreamToolCallDecision{Allow: true}
+		}
+		tDec, tTrip := p.engine.CheckToolCall(runID, tenant, agent, tc.ID, tc.Name, tc.ArgsJSON)
+		if tTrip != nil {
+			p.emitRunToCloud(runID, nil)
+			return StreamToolCallDecision{Allow: false, TripError: tTrip}
+		}
+		if tDec.Action == "require_approval" {
+			out := p.resolveToolApproval(ctx, runID, tenant, agent, model, tc.Name, tc.ArgsJSON, tDec.Rule, false)
+			return StreamToolCallDecision{
+				Allow:      out.allowed,
+				EditedArgs: out.editedArgs,
+				TripError:  out.trip,
+			}
+		}
+		return StreamToolCallDecision{Allow: true}
+	}
+
 	var sum StreamSummary
 	if provider == "anthropic" {
-		sum = RelayAnthropicSSE(w, upstreamResp.StatusCode, upstreamResp.Body, model)
+		sum = relayAnthropicSSE(w, upstreamResp.StatusCode, upstreamResp.Body, model, gate)
 	} else {
-		sum = RelayOpenAISSE(w, upstreamResp.StatusCode, upstreamResp.Body, model)
+		sum = relayOpenAISSE(w, upstreamResp.StatusCode, upstreamResp.Body, model, gate)
 	}
 	if sum.Model != "" {
 		model = sum.Model
@@ -765,6 +778,11 @@ func (p *Proxy) streamProviderPassthrough(w http.ResponseWriter, upstreamResp *h
 	if upstreamResp.StatusCode >= 400 {
 		turnStatus = fmt.Sprintf("http_%d", upstreamResp.StatusCode)
 		turnMsg = fmt.Sprintf("Upstream returned HTTP %d (no tokens billed)", upstreamResp.StatusCode)
+	} else if sum.Blocked {
+		turnStatus = "blocked"
+		if sum.TripError != nil {
+			turnMsg = sum.TripError.Message
+		}
 	}
 
 	ev := p.engine.RecordTurn(fuses.TurnRecordInput{
@@ -783,12 +801,7 @@ func (p *Proxy) streamProviderPassthrough(w http.ResponseWriter, upstreamResp *h
 		Status:           turnStatus,
 		Message:          turnMsg,
 	})
-	for _, tc := range sum.ToolCalls {
-		if tc.Name != "" {
-			_, _ = p.engine.CheckToolCall(runID, tenant, agent, tc.ID, tc.Name, tc.ArgsJSON)
-		}
-	}
-	p.metrics.IncCounter("fusebox_proxy_requests_total", map[string]string{"provider": provider, "status": "streamed"}, 1)
+	p.metrics.IncCounter("fusebox_proxy_requests_total", map[string]string{"provider": provider, "status": turnStatus}, 1)
 	p.emitRunToCloud(runID, &ev)
 }
 
@@ -815,14 +828,18 @@ type anthropicContentBlock struct {
 	Text  string          `json:"text,omitempty"`
 }
 
+type anthropicUsage struct {
+	InputTokens              int `json:"input_tokens"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+	OutputTokens             int `json:"output_tokens"`
+}
+
 type anthropicResponse struct {
 	ID      string                  `json:"id"`
 	Model   string                  `json:"model"`
 	Content []anthropicContentBlock `json:"content"`
-	Usage   *struct {
-		InputTokens  int `json:"input_tokens"`
-		OutputTokens int `json:"output_tokens"`
-	} `json:"usage"`
+	Usage   *anthropicUsage         `json:"usage"`
 }
 
 func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
@@ -895,7 +912,7 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 	defer upstreamResp.Body.Close()
 
 	if strings.Contains(strings.ToLower(upstreamResp.Header.Get("Content-Type")), "text/event-stream") {
-		p.streamProviderPassthrough(w, upstreamResp, "anthropic", runID, tenant, agent, env, effectiveModel, len(forwardBody), start)
+		p.streamProviderPassthrough(r.Context(), w, upstreamResp, "anthropic", runID, tenant, agent, env, effectiveModel, len(forwardBody), start)
 		return
 	}
 
@@ -914,11 +931,15 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 	}
 	var promptTok, compTok int
 	var costUSD float64
-	if respParsed.Usage != nil && (respParsed.Usage.InputTokens > 0 || respParsed.Usage.OutputTokens > 0) {
-		promptTok = respParsed.Usage.InputTokens
-		compTok = respParsed.Usage.OutputTokens
-		costUSD = pricing.EstimateCostUSD(modelUsed, promptTok, compTok)
-	} else if upstreamResp.StatusCode >= 200 && upstreamResp.StatusCode < 300 {
+	if respParsed.Usage != nil {
+		totalIn := respParsed.Usage.InputTokens + respParsed.Usage.CacheCreationInputTokens + respParsed.Usage.CacheReadInputTokens
+		if totalIn > 0 || respParsed.Usage.OutputTokens > 0 {
+			promptTok = totalIn
+			compTok = respParsed.Usage.OutputTokens
+			costUSD = pricing.EstimateCostUSD(modelUsed, promptTok, compTok)
+		}
+	}
+	if promptTok == 0 && compTok == 0 && upstreamResp.StatusCode >= 200 && upstreamResp.StatusCode < 300 {
 		promptTok, compTok, costUSD = pricing.EstimateFallback(modelUsed, len(forwardBody), len(respBytes))
 	}
 
@@ -970,93 +991,16 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		if tDec.Action == "require_approval" {
-			p.emitRunToCloud(runID, nil)
-			ruleName := ""
-			reason := "Requires operator approval"
-			if tDec.Rule != nil {
-				ruleName = tDec.Rule.Name
-				reason = tDec.Rule.Reason
-			}
-			approvalDec, err := p.requestAndWaitApproval(r.Context(), ApprovalRequest{
-				ID:           "apr-" + randomHex(6),
-				RunID:        runID,
-				Tenant:       tenant,
-				Agent:        agent,
-				RuleName:     ruleName,
-				ToolName:     blk.Name,
-				OriginalArgs: policy.CanonicalizeJSON(argsStr),
-				Reason:       reason,
-			})
-			if err != nil || approvalDec.Decision == "expired" {
-				p.emitRunToCloud(runID, nil)
-				writeTripError(w, &fuses.TripError{
-					HTTPStatus: 403,
-					Code:       "fusebox_policy_denied",
-					Fuse:       "blast_radius",
-					RunID:      runID,
-					Rule:       ruleName,
-					Tool:       blk.Name,
-					Message:    "Approval request timed out or was canceled",
-				})
+			out := p.resolveToolApproval(r.Context(), runID, tenant, agent, modelUsed, blk.Name, argsStr, tDec.Rule, false)
+			if !out.allowed {
+				writeTripError(w, out.trip)
 				return
 			}
-			switch approvalDec.Decision {
-			case "approve":
-				p.engine.SetRunStatus(runID, "closed")
-				p.engine.RecordEvent(runID, tenant, agent, fuses.TraceEvent{
-					Kind:     "approval_resolved",
-					Model:    modelUsed,
-					ToolName: blk.Name,
-					ToolArgs: policy.CanonicalizeJSON(argsStr),
-					Rule:     ruleName,
-					Status:   "approved",
-					Message:  formatApprovalMessage("Approved", approvalDec),
-				})
-			case "approve_edited":
-				newArgs := policy.CanonicalizeJSON(approvalDec.EditedArgs)
-				if origAmt, ok1 := policy.ExtractNumericField(argsStr, "amount_usd"); ok1 {
-					if newAmt, ok2 := policy.ExtractNumericField(newArgs, "amount_usd"); ok2 && origAmt > newAmt {
-						p.engine.AddEstimatedSavings(runID, origAmt-newAmt)
-					}
-				}
-				if rewritten, ok := rewriteAnthropicToolUseInput(editedBody, bi, newArgs); ok {
+			if out.editedArgs != "" {
+				if rewritten, ok := rewriteAnthropicToolUseInput(editedBody, bi, out.editedArgs); ok {
 					editedBody = rewritten
 					bodyModified = true
 				}
-				p.engine.SetRunStatus(runID, "closed")
-				p.engine.RecordEvent(runID, tenant, agent, fuses.TraceEvent{
-					Kind:     "approval_resolved",
-					Model:    modelUsed,
-					ToolName: blk.Name,
-					ToolArgs: newArgs,
-					Rule:     ruleName,
-					Status:   "approved_edited",
-					Message:  formatApprovalMessage("Approved with edited arguments", approvalDec),
-				})
-			case "kill_run":
-				p.engine.KillRun(runID, "Killed by operator during approval review")
-				p.emitRunToCloud(runID, nil)
-				writeTripError(w, &fuses.TripError{
-					HTTPStatus: 423,
-					Code:       "fusebox_circuit_killed",
-					Fuse:       "kill_switch",
-					RunID:      runID,
-					Message:    "Circuit manually tripped by operator",
-				})
-				return
-			default:
-				p.engine.SetRunStatus(runID, "tripped")
-				p.emitRunToCloud(runID, nil)
-				writeTripError(w, &fuses.TripError{
-					HTTPStatus: 403,
-					Code:       "fusebox_policy_denied",
-					Fuse:       "blast_radius",
-					RunID:      runID,
-					Rule:       ruleName,
-					Tool:       blk.Name,
-					Message:    fmt.Sprintf("Tool call %s denied by operator (%s)", blk.Name, ruleName),
-				})
-				return
 			}
 		}
 	}
@@ -1128,92 +1072,17 @@ func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if tDec.Action == "require_approval" {
-			p.emitRunToCloud(runID, nil)
-			ruleName := ""
-			reason := "MCP tool call requires operator approval"
-			if tDec.Rule != nil {
-				ruleName = tDec.Rule.Name
-				reason = tDec.Rule.Reason
-			}
-			approvalDec, err := p.requestAndWaitApproval(r.Context(), ApprovalRequest{
-				ID:           "apr-" + randomHex(6),
-				RunID:        runID,
-				Tenant:       tenant,
-				Agent:        agent,
-				RuleName:     ruleName,
-				ToolName:     toolName,
-				OriginalArgs: argsStr,
-				Reason:       reason,
-			})
-			if err != nil || approvalDec.Decision == "expired" {
-				p.emitRunToCloud(runID, nil)
-				writeTripError(w, &fuses.TripError{
-					HTTPStatus: 403,
-					Code:       "fusebox_policy_denied",
-					Fuse:       "blast_radius",
-					RunID:      runID,
-					Rule:       ruleName,
-					Tool:       toolName,
-					Message:    "MCP approval request timed out",
-				})
+			out := p.resolveToolApproval(r.Context(), runID, tenant, agent, "mcp", toolName, argsStr, tDec.Rule, true)
+			if !out.allowed {
+				writeTripError(w, out.trip)
 				return
 			}
-			switch approvalDec.Decision {
-			case "approve":
-				p.engine.SetRunStatus(runID, "closed")
-				p.engine.RecordEvent(runID, tenant, agent, fuses.TraceEvent{
-					Kind:     "approval_resolved",
-					ToolName: toolName,
-					ToolArgs: argsStr,
-					Rule:     ruleName,
-					Status:   "approved",
-					Message:  formatApprovalMessage("Approved MCP tool call", approvalDec),
-				})
-			case "approve_edited":
-				newArgs := policy.CanonicalizeJSON(approvalDec.EditedArgs)
-				if origAmt, ok1 := policy.ExtractNumericField(argsStr, "amount_usd"); ok1 {
-					if newAmt, ok2 := policy.ExtractNumericField(newArgs, "amount_usd"); ok2 && origAmt > newAmt {
-						p.engine.AddEstimatedSavings(runID, origAmt-newAmt)
-					}
-				}
-				if rewritten, ok := rewriteMCPArguments(forwardBody, newArgs); ok {
+			if out.editedArgs != "" {
+				if rewritten, ok := rewriteMCPArguments(forwardBody, out.editedArgs); ok {
 					forwardBody = rewritten
-					argsStr = newArgs
+					argsStr = out.editedArgs
 					w.Header().Set("X-Fusebox-Args-Edited", "true")
 				}
-				p.engine.SetRunStatus(runID, "closed")
-				p.engine.RecordEvent(runID, tenant, agent, fuses.TraceEvent{
-					Kind:     "approval_resolved",
-					ToolName: toolName,
-					ToolArgs: newArgs,
-					Rule:     ruleName,
-					Status:   "approved_edited",
-					Message:  formatApprovalMessage("Approved MCP tool call with edited arguments", approvalDec),
-				})
-			case "kill_run":
-				p.engine.KillRun(runID, "Killed by operator during MCP approval review")
-				p.emitRunToCloud(runID, nil)
-				writeTripError(w, &fuses.TripError{
-					HTTPStatus: 423,
-					Code:       "fusebox_circuit_killed",
-					Fuse:       "kill_switch",
-					RunID:      runID,
-					Message:    "Circuit manually tripped by operator",
-				})
-				return
-			default:
-				p.engine.SetRunStatus(runID, "tripped")
-				p.emitRunToCloud(runID, nil)
-				writeTripError(w, &fuses.TripError{
-					HTTPStatus: 403,
-					Code:       "fusebox_policy_denied",
-					Fuse:       "blast_radius",
-					RunID:      runID,
-					Rule:       ruleName,
-					Tool:       toolName,
-					Message:    fmt.Sprintf("MCP tool call %s denied by operator (%s)", toolName, ruleName),
-				})
-				return
 			}
 		}
 	}
@@ -1261,6 +1130,184 @@ func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 // Approval Registration & Long-Poll (Cloud or Local Broker)
 // -----------------------------------------------------------------------------
 
+type approvalOutcome struct {
+	allowed    bool
+	editedArgs string
+	trip       *fuses.TripError
+}
+
+func (p *Proxy) resolveToolApproval(ctx context.Context, runID, tenant, agent, model, toolName, argsJSON string, rule *policy.ToolRule, isMCP bool) approvalOutcome {
+	// Push the hold state immediately so the Control Plane UI shows the run in HOLD.
+	p.emitRunToCloud(runID, nil)
+
+	ruleName := ""
+	reason := "Requires operator approval"
+	if isMCP {
+		reason = "MCP tool call requires operator approval"
+	}
+	if rule != nil {
+		ruleName = rule.Name
+		if rule.Reason != "" {
+			reason = rule.Reason
+		}
+	}
+	canonicalArgs := policy.CanonicalizeJSON(argsJSON)
+
+	approvalDec, err := p.requestAndWaitApproval(ctx, ApprovalRequest{
+		ID:           "apr-" + randomHex(6),
+		RunID:        runID,
+		Tenant:       tenant,
+		Agent:        agent,
+		RuleName:     ruleName,
+		ToolName:     toolName,
+		OriginalArgs: canonicalArgs,
+		Reason:       reason,
+	})
+	if err != nil || approvalDec.Decision == "expired" {
+		if errors.Is(err, errCloudApproval) {
+			tripErr := &fuses.TripError{
+				HTTPStatus: http.StatusBadGateway,
+				Code:       protocol.ErrCodeUpstreamError,
+				Fuse:       "blast_radius",
+				RunID:      runID,
+				Rule:       ruleName,
+				Tool:       toolName,
+				Message:    err.Error(),
+			}
+			p.engine.SetRunStatus(runID, "tripped")
+			p.engine.RecordEvent(runID, tenant, agent, fuses.TraceEvent{
+				Kind:     "approval_resolved",
+				Model:    model,
+				ToolName: toolName,
+				ToolArgs: canonicalArgs,
+				Rule:     ruleName,
+				Status:   "error",
+				Message:  tripErr.Message,
+			})
+			p.emitRunToCloud(runID, nil)
+			return approvalOutcome{allowed: false, trip: tripErr}
+		}
+
+		msg := "Approval request timed out or was canceled"
+		if isMCP {
+			msg = "MCP approval request timed out or was canceled"
+		}
+		tripErr := &fuses.TripError{
+			HTTPStatus: http.StatusForbidden,
+			Code:       protocol.ErrCodePolicyDenied,
+			Fuse:       "blast_radius",
+			RunID:      runID,
+			Rule:       ruleName,
+			Tool:       toolName,
+			Message:    msg,
+		}
+		p.engine.SetRunStatus(runID, "tripped")
+		p.engine.RecordEvent(runID, tenant, agent, fuses.TraceEvent{
+			Kind:     "approval_resolved",
+			Model:    model,
+			ToolName: toolName,
+			ToolArgs: canonicalArgs,
+			Rule:     ruleName,
+			Status:   "expired",
+			Message:  tripErr.Message,
+		})
+		p.emitRunToCloud(runID, nil)
+		return approvalOutcome{allowed: false, trip: tripErr}
+	}
+
+	switch approvalDec.Decision {
+	case "approve":
+		p.engine.SetRunStatus(runID, "closed")
+		prefix := "Approved"
+		if isMCP {
+			prefix = "Approved MCP tool call"
+		}
+		p.engine.RecordEvent(runID, tenant, agent, fuses.TraceEvent{
+			Kind:     "approval_resolved",
+			Model:    model,
+			ToolName: toolName,
+			ToolArgs: canonicalArgs,
+			Rule:     ruleName,
+			Status:   "approved",
+			Message:  formatApprovalMessage(prefix, approvalDec),
+		})
+		return approvalOutcome{allowed: true}
+
+	case "approve_edited":
+		newArgs := policy.CanonicalizeJSON(approvalDec.EditedArgs)
+		if origAmt, ok1 := policy.ExtractNumericField(argsJSON, "amount_usd"); ok1 {
+			if newAmt, ok2 := policy.ExtractNumericField(newArgs, "amount_usd"); ok2 && origAmt > newAmt {
+				p.engine.AddEstimatedSavings(runID, origAmt-newAmt)
+			}
+		}
+		p.engine.SetRunStatus(runID, "closed")
+		prefix := "Approved with edited arguments"
+		if isMCP {
+			prefix = "Approved MCP tool call with edited arguments"
+		}
+		p.engine.RecordEvent(runID, tenant, agent, fuses.TraceEvent{
+			Kind:     "approval_resolved",
+			Model:    model,
+			ToolName: toolName,
+			ToolArgs: newArgs,
+			Rule:     ruleName,
+			Status:   "approved_edited",
+			Message:  formatApprovalMessage(prefix, approvalDec),
+		})
+		return approvalOutcome{allowed: true, editedArgs: newArgs}
+
+	case "kill_run":
+		killReason := "Killed by operator during approval review"
+		if isMCP {
+			killReason = "Killed by operator during MCP approval review"
+		}
+		p.engine.KillRun(runID, killReason)
+		p.emitRunToCloud(runID, nil)
+		return approvalOutcome{
+			allowed: false,
+			trip: &fuses.TripError{
+				HTTPStatus: 423,
+				Code:       protocol.ErrCodeCircuitKilled,
+				Fuse:       "kill_switch",
+				RunID:      runID,
+				Message:    "Circuit manually tripped by operator",
+			},
+		}
+
+	default: // "deny"
+		if origAmt, ok := policy.ExtractNumericField(argsJSON, "amount_usd"); ok && origAmt > 0 {
+			p.engine.AddEstimatedSavings(runID, origAmt)
+		}
+		p.engine.SetRunStatus(runID, "tripped")
+		p.engine.RecordEvent(runID, tenant, agent, fuses.TraceEvent{
+			Kind:     "approval_resolved",
+			Model:    model,
+			ToolName: toolName,
+			ToolArgs: canonicalArgs,
+			Rule:     ruleName,
+			Status:   "denied",
+			Message:  formatApprovalMessage("Denied by operator", approvalDec),
+		})
+		p.emitRunToCloud(runID, nil)
+		denyMsg := fmt.Sprintf("Tool call %s denied by operator (%s)", toolName, ruleName)
+		if isMCP {
+			denyMsg = fmt.Sprintf("MCP tool call %s denied by operator (%s)", toolName, ruleName)
+		}
+		return approvalOutcome{
+			allowed: false,
+			trip: &fuses.TripError{
+				HTTPStatus: http.StatusForbidden,
+				Code:       protocol.ErrCodePolicyDenied,
+				Fuse:       "blast_radius",
+				RunID:      runID,
+				Rule:       ruleName,
+				Tool:       toolName,
+				Message:    denyMsg,
+			},
+		}
+	}
+}
+
 func (p *Proxy) requestAndWaitApproval(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error) {
 	if p.cfg.CloudURL == "" {
 		return p.waitLocalApproval(ctx, req)
@@ -1275,10 +1322,22 @@ func (p *Proxy) requestAndWaitApproval(ctx context.Context, req ApprovalRequest)
 		return ApprovalDecision{}, err
 	}
 	regReq.Header.Set("Content-Type", "application/json")
+	regReq.Header.Set(protocol.HeaderProxyID, p.proxyID)
 	p.attachCloudAuth(regReq)
 	regResp, err := p.cloudClient.Do(regReq)
 	if err != nil {
-		return ApprovalDecision{}, err
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return ApprovalDecision{Decision: "expired"}, err
+		}
+		return ApprovalDecision{}, fmt.Errorf("%w: cloud approval registration failed: %v", errCloudApproval, err)
+	}
+	if regResp.StatusCode < 200 || regResp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(regResp.Body, 4096))
+		regResp.Body.Close()
+		if regResp.StatusCode == http.StatusUnauthorized || regResp.StatusCode == http.StatusForbidden {
+			return ApprovalDecision{}, fmt.Errorf("%w: cloud authentication failed (HTTP %d): check --api-key / FUSEBOX_API_KEY: %s", errCloudApproval, regResp.StatusCode, strings.TrimSpace(string(errBody)))
+		}
+		return ApprovalDecision{}, fmt.Errorf("%w: cloud approval registration failed (HTTP %d): %s", errCloudApproval, regResp.StatusCode, strings.TrimSpace(string(errBody)))
 	}
 	var regOut struct {
 		ID string `json:"id"`
@@ -1297,16 +1356,31 @@ func (p *Proxy) requestAndWaitApproval(ctx context.Context, req ApprovalRequest)
 	if err != nil {
 		return ApprovalDecision{}, err
 	}
+	waitReq.Header.Set(protocol.HeaderProxyID, p.proxyID)
 	p.attachCloudAuth(waitReq)
 	waitResp, err := p.cloudClient.Do(waitReq)
 	if err != nil {
-		return ApprovalDecision{Decision: "expired"}, err
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return ApprovalDecision{Decision: "expired"}, err
+		}
+		return ApprovalDecision{}, fmt.Errorf("%w: cloud approval wait failed: %v", errCloudApproval, err)
 	}
 	defer waitResp.Body.Close()
 
+	if waitResp.StatusCode < 200 || waitResp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(waitResp.Body, 4096))
+		if waitResp.StatusCode == http.StatusUnauthorized || waitResp.StatusCode == http.StatusForbidden {
+			return ApprovalDecision{}, fmt.Errorf("%w: cloud authentication failed (HTTP %d): check --api-key / FUSEBOX_API_KEY: %s", errCloudApproval, waitResp.StatusCode, strings.TrimSpace(string(errBody)))
+		}
+		return ApprovalDecision{}, fmt.Errorf("%w: cloud approval wait failed (HTTP %d): %s", errCloudApproval, waitResp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+
 	var dec ApprovalDecision
 	if err := json.NewDecoder(waitResp.Body).Decode(&dec); err != nil {
-		return ApprovalDecision{Decision: "expired"}, err
+		return ApprovalDecision{}, fmt.Errorf("%w: failed to decode cloud approval response: %v", errCloudApproval, err)
+	}
+	if strings.TrimSpace(dec.Decision) == "" {
+		return ApprovalDecision{}, fmt.Errorf("%w: cloud approval returned empty decision", errCloudApproval)
 	}
 	return dec, nil
 }
@@ -1374,11 +1448,21 @@ func (p *Proxy) forwardUpstream(ctx context.Context, orig *http.Request, path st
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	for _, hdr := range []string{"Authorization", "x-api-key", "anthropic-version", "X-Fusebox-Run-Id", "X-Fusebox-Tenant", "X-Fusebox-Agent", "X-Fusebox-Env"} {
-		if v := orig.Header.Get(hdr); v != "" {
-			req.Header.Set(hdr, v)
+	for _, hdr := range []string{"Authorization", "x-api-key", "anthropic-version", "anthropic-beta"} {
+		for _, v := range orig.Header.Values(hdr) {
+			if v != "" {
+				req.Header.Add(hdr, v)
+			}
 		}
 	}
+	// Strip any internal Fusebox metadata headers so they never leak to upstream providers.
+	for k := range req.Header {
+		if strings.HasPrefix(strings.ToLower(k), "x-fusebox-") {
+			req.Header.Del(k)
+		}
+	}
+	// Strip Accept-Encoding so Go's http.Transport transparently negotiates and decompresses gzip.
+	req.Header.Del("Accept-Encoding")
 	return p.client.Do(req)
 }
 
@@ -1495,6 +1579,8 @@ func copyUpstreamHeaders(w http.ResponseWriter, src http.Header) {
 			w.Header().Set(h, v)
 		}
 	}
+	w.Header().Del("Content-Encoding")
+	w.Header().Del("Content-Length")
 }
 
 func writeTripError(w http.ResponseWriter, trip *fuses.TripError) {

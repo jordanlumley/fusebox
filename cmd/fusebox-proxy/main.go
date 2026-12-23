@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -82,9 +84,15 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	ln, err := listenTCP(addr, logger)
+	if err != nil {
+		os.Exit(1)
+	}
+
+	logger.Info("listening", "version", version, "addr", "http://127.0.0.1"+addr, "upstream_url", *upstreamURL)
+
 	go func() {
-		logger.Info("listening", "version", version, "addr", "http://127.0.0.1"+addr, "upstream_url", *upstreamURL)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			logger.Error("server error", "error", err.Error())
 			os.Exit(1)
 		}
@@ -95,6 +103,30 @@ func main() {
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutCtx)
+}
+
+func listenTCP(addr string, logger *slog.Logger) (net.Listener, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		if isAddrInUse(err) {
+			if logger != nil {
+				logger.Error("port already in use; retry with --port 4101 or stop existing fusebox-proxy", "addr", addr, "error", err.Error())
+			}
+			return nil, fmt.Errorf("port %s already in use; retry with --port 4101 or stop existing fusebox-proxy: %w", addr, err)
+		}
+		if logger != nil {
+			logger.Error("listen failed", "addr", addr, "error", err.Error())
+		}
+		return nil, err
+	}
+	return ln, nil
+}
+
+func isAddrInUse(err error) bool {
+	if errors.Is(err, syscall.EADDRINUSE) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "address already in use")
 }
 
 func envOrDefault(key, fallback string) string {

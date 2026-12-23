@@ -85,6 +85,13 @@ func runDemo(ctx context.Context, cfg demoConfig) (demoResult, error) {
 		cfg.SyncWait = 300 * time.Millisecond
 	}
 	cloudURL := strings.TrimRight(strings.TrimSpace(cfg.CloudURL), "/")
+	apiKey := strings.TrimSpace(cfg.APIKey)
+
+	if cloudURL != "" {
+		if err := preflightDemoCloudAuth(ctx, cloudURL, apiKey); err != nil {
+			return demoResult{}, err
+		}
+	}
 
 	// 1. Start ephemeral in-process mock LLM upstream on 127.0.0.1:0
 	mockLn, err := net.Listen("tcp", "127.0.0.1:0")
@@ -189,10 +196,37 @@ func runDemo(ctx context.Context, cfg demoConfig) (demoResult, error) {
 		fmt.Fprintln(cfg.Out, "")
 	}
 
-	if res.DLP.Status == "failed" || res.Loop.Status == "failed" {
+	if res.DLP.Status == "failed" || res.Approval.Status == "failed" || res.Loop.Status == "failed" {
 		return res, fmt.Errorf("one or more demo checks failed")
 	}
 	return res, nil
+}
+
+func preflightDemoCloudAuth(ctx context.Context, cloudURL, apiKey string) error {
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, cloudURL+"/api/v1/internal/policy", nil)
+	if err != nil {
+		return fmt.Errorf("invalid cloud URL %q: %w", cloudURL, err)
+	}
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("cannot reach Fusebox Cloud at %s: %w", cloudURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return fmt.Errorf("Fusebox Cloud authentication failed (HTTP %d): check --api-key / FUSEBOX_API_KEY (%s)", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return fmt.Errorf("Fusebox Cloud pre-flight check failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
 }
 
 func runDemoDLPStep(ctx context.Context, client *http.Client, proxyURL, cloudURL, runID string, out io.Writer) demoStepResult {

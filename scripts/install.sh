@@ -33,31 +33,76 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-VERSION="${FUSEBOX_VERSION:-latest}"
-if [ "$VERSION" = "latest" ]; then
-  API_URL="https://api.github.com/repos/${REPO}/releases/latest"
-  TAG="$(curl -fsSL "$API_URL" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-else
-  TAG="$VERSION"
-fi
+warn_path() {
+  case ":${PATH:-}:" in
+    *":$1:"*) ;;
+    *)
+      echo "Warning: $1 is not in your PATH." >&2
+      echo "Add it to your shell profile: export PATH=\"$1:\$PATH\"" >&2
+      ;;
+  esac
+}
 
-if [ -n "$TAG" ]; then
-  ASSET="${BINARY}_${OS}_${ARCH}.tar.gz"
-  URL="https://github.com/${REPO}/releases/download/${TAG}/${ASSET}"
-  echo "Downloading ${BINARY} ${TAG} (${OS}/${ARCH})..."
-  if curl -fsSL "$URL" -o "${TMP_DIR}/${ASSET}"; then
-    tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR"
-    install -m 0755 "${TMP_DIR}/${BINARY}" "${INSTALL_DIR}/${BINARY}"
-    echo "Installed ${BINARY} ${TAG} to ${INSTALL_DIR}/${BINARY}"
-    echo "Run: ${BINARY} --version"
-    exit 0
+verify_checksum() {
+  file="$1"
+  checksums="$2"
+  asset_name="$3"
+
+  expected="$(awk -v target="$asset_name" '$2 == target || $2 == ("*" target) { print $1; exit }' "$checksums")"
+  if [ -z "$expected" ]; then
+    echo "Warning: ${asset_name} not listed in checksums.txt; skipping SHA-256 verification." >&2
+    return 0
   fi
+
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$file" | awk '{ print $1 }')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$file" | awk '{ print $1 }')"
+  elif command -v openssl >/dev/null 2>&1; then
+    actual="$(openssl dgst -sha256 "$file" | awk '{ print $NF }')"
+  else
+    echo "Warning: no sha256sum, shasum, or openssl found; skipping SHA-256 verification." >&2
+    return 0
+  fi
+
+  if [ "$actual" != "$expected" ]; then
+    echo "Error: SHA-256 checksum mismatch for ${asset_name}." >&2
+    echo "  expected: ${expected}" >&2
+    echo "  actual:   ${actual}" >&2
+    return 1
+  fi
+  echo "Verified SHA-256 checksum for ${asset_name}."
+}
+
+VERSION="${FUSEBOX_VERSION:-latest}"
+ASSET="${BINARY}_${OS}_${ARCH}.tar.gz"
+if [ "$VERSION" = "latest" ]; then
+  BASE_URL="https://github.com/${REPO}/releases/latest/download"
+else
+  BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+fi
+URL="${BASE_URL}/${ASSET}"
+CHECKSUMS_URL="${BASE_URL}/checksums.txt"
+
+echo "Downloading ${BINARY} (${VERSION}, ${OS}/${ARCH})..."
+if curl -fsSL "$URL" -o "${TMP_DIR}/${ASSET}"; then
+  if curl -fsSL "$CHECKSUMS_URL" -o "${TMP_DIR}/checksums.txt" 2>/dev/null; then
+    verify_checksum "${TMP_DIR}/${ASSET}" "${TMP_DIR}/checksums.txt" "$ASSET"
+  fi
+  tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR"
+  install -m 0755 "${TMP_DIR}/${BINARY}" "${INSTALL_DIR}/${BINARY}"
+  echo "Installed ${BINARY} (${VERSION}) to ${INSTALL_DIR}/${BINARY}"
+  warn_path "$INSTALL_DIR"
+  echo "Run: ${BINARY} --version"
+  exit 0
 fi
 
 if command -v go >/dev/null 2>&1; then
-  echo "No prebuilt release archive found for ${OS}/${ARCH}; installing from source via go install..."
-  GOBIN="$INSTALL_DIR" go install "github.com/${REPO}/cmd/${BINARY}@latest"
-  echo "Installed ${BINARY} to ${INSTALL_DIR}/${BINARY}"
+  GO_REF="$VERSION"
+  echo "No prebuilt release archive found for ${OS}/${ARCH}; installing from source via go install (@${GO_REF})..."
+  GOBIN="$INSTALL_DIR" go install "github.com/${REPO}/cmd/${BINARY}@${GO_REF}"
+  echo "Installed ${BINARY} (${GO_REF}) to ${INSTALL_DIR}/${BINARY}"
+  warn_path "$INSTALL_DIR"
   exit 0
 fi
 

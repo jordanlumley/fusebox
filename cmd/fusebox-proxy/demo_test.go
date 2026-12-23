@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -152,5 +154,64 @@ func TestRunDemoEndToEndWithLiveApproval(t *testing.T) {
 		if !strings.Contains(output, want) {
 			t.Fatalf("demo output missing %q:\n%s", want, output)
 		}
+	}
+}
+
+func TestRunDemoFailsFastOnCloudAuthError(t *testing.T) {
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(fmt.Sprintf("HTTP_%d", code), func(t *testing.T) {
+			cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(code)
+				_, _ = w.Write([]byte(`{"error":"invalid api key"}`))
+			}))
+			defer cloudSrv.Close()
+
+			var out bytes.Buffer
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			_, err := runDemo(ctx, demoConfig{
+				CloudURL:        cloudSrv.URL,
+				APIKey:          "invalid_key",
+				ApprovalTimeout: 1 * time.Second,
+				Out:             &out,
+			})
+			if err == nil {
+				t.Fatalf("expected runDemo to fail on cloud HTTP %d, but succeeded:\n%s", code, out.String())
+			}
+			if !strings.Contains(err.Error(), "authentication failed") {
+				t.Fatalf("expected clear auth failure error, got: %v", err)
+			}
+			if strings.Contains(out.String(), "PASSED") {
+				t.Fatalf("demo must not print false-positive PASSED on auth failure:\n%s", out.String())
+			}
+		})
+	}
+}
+
+func TestListenTCPAddrInUseHint(t *testing.T) {
+	existing, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to bind ephemeral port: %v", err)
+	}
+	defer existing.Close()
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+	ln, err := listenTCP(existing.Addr().String(), logger)
+	if ln != nil {
+		ln.Close()
+		t.Fatalf("expected listenTCP to fail on already-bound address %s", existing.Addr().String())
+	}
+	if err == nil {
+		t.Fatalf("expected error on already-bound port")
+	}
+	if !strings.Contains(err.Error(), "already in use") || !strings.Contains(err.Error(), "--port 4101") {
+		t.Fatalf("expected actionable port-in-use hint in error, got: %v", err)
+	}
+	if !strings.Contains(logBuf.String(), "port already in use; retry with --port 4101") {
+		t.Fatalf("expected actionable port-in-use hint in logs, got: %s", logBuf.String())
 	}
 }

@@ -1,4 +1,4 @@
-.PHONY: test bench build run demo clean
+.PHONY: test bench build verify run demo clean
 
 BIN_DIR := bin
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
@@ -15,6 +15,8 @@ build:
 	@mkdir -p $(BIN_DIR)
 	CGO_ENABLED=0 go build -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/fusebox-proxy ./cmd/fusebox-proxy
 	CGO_ENABLED=0 go build -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/fusebox-chaos ./cmd/fusebox-chaos
+
+verify: test build bench
 
 run: build
 	./$(BIN_DIR)/fusebox-proxy

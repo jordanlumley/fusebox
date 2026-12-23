@@ -71,3 +71,31 @@ func TestRelayAnthropicSSEParsesUsageAndToolUseBlocks(t *testing.T) {
 		t.Fatalf("unexpected Anthropic streamed tool calls: %+v", sum.ToolCalls)
 	}
 }
+
+func TestRelayAnthropicSSEIncludesCacheTokens(t *testing.T) {
+	stream := strings.Join([]string{
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"id":"msg_cache","model":"claude-sonnet-4","usage":{"input_tokens":120,"cache_creation_input_tokens":1500,"cache_read_input_tokens":8000,"output_tokens":5}}}`,
+		``,
+		`event: content_block_start`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Cached answer."}}`,
+		``,
+		`event: message_delta`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}`,
+		``,
+		`event: message_stop`,
+		`data: {"type":"message_stop"}`,
+		``,
+	}, "\n")
+
+	rec := httptest.NewRecorder()
+	sum := proxy.RelayAnthropicSSE(rec, http.StatusOK, strings.NewReader(stream), "claude-sonnet-4")
+
+	wantPrompt := 120 + 1500 + 8000
+	if sum.PromptTokens != wantPrompt || sum.CompletionTokens != 42 {
+		t.Fatalf("expected PromptTokens=%d CompletionTokens=42, got %+v", wantPrompt, sum)
+	}
+}
