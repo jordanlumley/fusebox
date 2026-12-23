@@ -82,6 +82,9 @@ func main() {
 		Addr:              addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	ln, err := listenTCP(addr, logger)
@@ -91,14 +94,18 @@ func main() {
 
 	logger.Info("listening", "version", version, "addr", "http://127.0.0.1"+addr, "upstream_url", *upstreamURL)
 
+	srvErrCh := make(chan error, 1)
 	go func() {
 		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-			logger.Error("server error", "error", err.Error())
-			os.Exit(1)
+			srvErrCh <- err
 		}
 	}()
 
-	<-ctx.Done()
+	select {
+	case <-ctx.Done():
+	case err := <-srvErrCh:
+		logger.Error("server error", "error", err.Error())
+	}
 	logger.Info("shutting down")
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

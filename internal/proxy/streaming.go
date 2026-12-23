@@ -83,7 +83,9 @@ func relayOpenAISSE(w http.ResponseWriter, statusCode int, body io.Reader, defau
 		args strings.Builder
 	}
 	byIdx := make(map[int]*partialTool)
+	const maxBufferedToolBytes = 4 << 20 // 4 MiB cap on buffered SSE tool-call frames
 	buffering := false
+	bufferedBytes := 0
 	var bufferedLines [][]byte
 
 	for scanner.Scan() {
@@ -146,6 +148,10 @@ func relayOpenAISSE(w http.ResponseWriter, statusCode int, body io.Reader, defau
 		}
 
 		if buffering {
+			bufferedBytes += len(line)
+			if bufferedBytes > maxBufferedToolBytes {
+				return sum
+			}
 			cp := make([]byte, len(line))
 			copy(cp, line)
 			bufferedLines = append(bufferedLines, cp)
@@ -266,12 +272,19 @@ func relayAnthropicSSE(w http.ResponseWriter, statusCode int, body io.Reader, de
 	var currentFrame [][]byte
 	var bufferedFrames [][][]byte
 
+	const maxAnthropicBufferedBytes = 4 << 20 // 4 MiB cap on buffered SSE tool-call frames
+	anthropicBufferedBytes := 0
 	flushCurrentFrame := func() {
 		if len(currentFrame) == 0 {
 			return
 		}
 		if buffering {
-			bufferedFrames = append(bufferedFrames, currentFrame)
+			for _, l := range currentFrame {
+				anthropicBufferedBytes += len(l)
+			}
+			if anthropicBufferedBytes <= maxAnthropicBufferedBytes {
+				bufferedFrames = append(bufferedFrames, currentFrame)
+			}
 		} else {
 			for _, l := range currentFrame {
 				writeLine(l)
