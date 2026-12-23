@@ -220,11 +220,11 @@ func preflightDemoCloudAuth(ctx context.Context, cloudURL, apiKey string) error 
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return fmt.Errorf("Fusebox Cloud authentication failed (HTTP %d): check --api-key / FUSEBOX_API_KEY (%s)", resp.StatusCode, strings.TrimSpace(string(body)))
+		return fmt.Errorf("fusebox cloud authentication failed (HTTP %d): check --api-key / FUSEBOX_API_KEY (%s)", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return fmt.Errorf("Fusebox Cloud pre-flight check failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return fmt.Errorf("fusebox cloud pre-flight check failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return nil
 }

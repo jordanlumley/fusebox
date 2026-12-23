@@ -513,9 +513,6 @@ func extractHeaders(r *http.Request) (runID, tenant, agent, env string) {
 
 type (
 	openAIRequest  = llmwire.OpenAIRequest
-	openAIMessage  = llmwire.OpenAIMessage
-	openAIToolCall = llmwire.OpenAIToolCall
-	openAIUsage    = llmwire.OpenAIUsage
 	openAIResponse = llmwire.OpenAIResponse
 )
 
@@ -783,9 +780,7 @@ func (p *Proxy) streamProviderPassthrough(ctx context.Context, w http.ResponseWr
 
 type (
 	anthropicRequest      = llmwire.AnthropicRequest
-	anthropicMessage      = llmwire.AnthropicMessage
 	anthropicContentBlock = llmwire.AnthropicContentBlock
-	anthropicUsage        = llmwire.AnthropicUsage
 	anthropicResponse     = llmwire.AnthropicResponse
 )
 
