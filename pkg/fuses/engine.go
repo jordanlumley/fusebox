@@ -407,7 +407,7 @@ func RedactSensitiveWithPatterns(text string, custom []policy.DLPPattern) string
 		if label == "" {
 			label = "CUSTOM"
 		}
-		out = re.ReplaceAllString(out, "[REDACTED:"+label+"]")
+		out = re.ReplaceAllLiteralString(out, "[REDACTED:"+label+"]")
 	}
 	return out
 }
@@ -427,10 +427,12 @@ func inferModelProvider(model string) string {
 func resolveProviderFallback(currentModel string, cfg policy.TenantDowngradeConfig) string {
 	provider := inferModelProvider(currentModel)
 	if len(cfg.ProviderFallbacks) > 0 {
-		if fb := strings.TrimSpace(cfg.ProviderFallbacks[provider]); fb != "" {
-			if inferModelProvider(fb) == provider {
-				return fb
-			}
+		fb := strings.TrimSpace(cfg.ProviderFallbacks[provider])
+		if fb == "" && provider == "google" {
+			fb = strings.TrimSpace(cfg.ProviderFallbacks["gemini"])
+		}
+		if fb != "" && inferModelProvider(fb) == provider {
+			return fb
 		}
 		return ""
 	}
@@ -501,10 +503,17 @@ func (e *Engine) appendEventLocked(rs *runState, ev TraceEvent, auditKind, audit
 			ev.Turn = 1
 		}
 	}
-	if e.policy.DLP.RedactPIIInLogs {
-		ev.Message = RedactSensitive(ev.Message)
-		ev.ToolArgs = RedactSensitive(ev.ToolArgs)
-		ev.ToolOutput = RedactSensitive(ev.ToolOutput)
+	effPolicy := policy.ResolveForContext(e.policy, rs.summary.Agent, rs.summary.Tenant, rs.summary.Env)
+	if effPolicy.DLP.RedactPIIInLogs {
+		custom := effPolicy.DLP.CustomPatterns
+		ev.Message = RedactSensitiveWithPatterns(ev.Message, custom)
+		ev.ToolArgs = RedactSensitiveWithPatterns(ev.ToolArgs, custom)
+		ev.ToolOutput = RedactSensitiveWithPatterns(ev.ToolOutput, custom)
+		ev.PromptPreview = RedactSensitiveWithPatterns(ev.PromptPreview, custom)
+		ev.ResponsePreview = RedactSensitiveWithPatterns(ev.ResponsePreview, custom)
+		for i := range ev.ToolCalls {
+			ev.ToolCalls[i].Args = RedactSensitiveWithPatterns(ev.ToolCalls[i].Args, custom)
+		}
 	}
 
 	if e.ledger != nil {
@@ -1230,6 +1239,14 @@ func (e *Engine) UpsertRunSnapshot(snap RunSummary) {
 	delta := roundUSD(snap.SpentUSD - prevSpent)
 	if delta > 0 {
 		ts.spentUSD = roundUSD(ts.spentUSD + delta)
+		nowYM := e.nowFn().UTC().Format("2006-01")
+		if ts.monthlyResetYM != nowYM {
+			ts.monthlyResetYM = nowYM
+			ts.monthlySpentUSD = 0
+		}
+		if snap.StartedAt == "" || strings.HasPrefix(snap.StartedAt, nowYM) || strings.HasPrefix(snap.UpdatedAt, nowYM) {
+			ts.monthlySpentUSD = roundUSD(ts.monthlySpentUSD + delta)
+		}
 		if snap.Model != "" {
 			ts.models[snap.Model] = roundUSD(ts.models[snap.Model] + delta)
 		}
@@ -1263,6 +1280,7 @@ func (e *Engine) DeleteRunsMatching(match func(RunSummary) bool) []string {
 	sort.Strings(deleted)
 
 	rebuilt := make(map[string]*tenantState)
+	nowYM := e.nowFn().UTC().Format("2006-01")
 	for _, rs := range e.runs {
 		tenant := rs.summary.Tenant
 		if tenant == "" {
@@ -1271,12 +1289,16 @@ func (e *Engine) DeleteRunsMatching(match func(RunSummary) bool) []string {
 		ts, ok := rebuilt[tenant]
 		if !ok {
 			ts = &tenantState{
-				models:     make(map[string]float64),
-				agentSpend: make(map[string]float64),
+				models:         make(map[string]float64),
+				agentSpend:     make(map[string]float64),
+				monthlyResetYM: nowYM,
 			}
 			rebuilt[tenant] = ts
 		}
 		ts.spentUSD = roundUSD(ts.spentUSD + rs.summary.SpentUSD)
+		if rs.summary.StartedAt == "" || strings.HasPrefix(rs.summary.StartedAt, nowYM) || strings.HasPrefix(rs.summary.UpdatedAt, nowYM) {
+			ts.monthlySpentUSD = roundUSD(ts.monthlySpentUSD + rs.summary.SpentUSD)
+		}
 		if rs.summary.Agent != "" {
 			ts.agentSpend[rs.summary.Agent] = roundUSD(ts.agentSpend[rs.summary.Agent] + rs.summary.SpentUSD)
 		}

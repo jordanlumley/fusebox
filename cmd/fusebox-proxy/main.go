@@ -27,7 +27,10 @@ func main() {
 	}
 
 	port := flag.String("port", envOrDefault("PORT", "4100"), "HTTP listen port")
-	upstreamURL := flag.String("upstream", envOrDefault("UPSTREAM_URL", "https://api.openai.com"), "Upstream LLM or MCP base URL")
+	upstreamURL := flag.String("upstream", envOrDefault("UPSTREAM_URL", "https://api.openai.com"), "Default upstream LLM or MCP base URL")
+	openaiUpstream := flag.String("openai-upstream", envOrDefault("OPENAI_UPSTREAM_URL", ""), "Optional OpenAI upstream base URL for /v1/chat/completions and /v1/responses")
+	anthropicUpstream := flag.String("anthropic-upstream", envOrDefault("ANTHROPIC_UPSTREAM_URL", ""), "Optional Anthropic upstream base URL for /v1/messages")
+	geminiUpstream := flag.String("gemini-upstream", envOrDefault("GEMINI_UPSTREAM_URL", ""), "Optional Google Gemini upstream base URL for /v1beta/models/...")
 	cloudURL := flag.String("cloud", envOrDefault("CLOUD_URL", ""), "Optional control plane URL for live policy sync and remote approvals")
 	apiKey := flag.String("api-key", envOrDefault("FUSEBOX_API_KEY", ""), "Optional Bearer API key (proxy:ingest) for control plane sync")
 	policyFile := flag.String("policy", envOrDefault("POLICY_FILE", "fusebox.yaml"), "Path to fusebox.yaml policy file")
@@ -54,8 +57,11 @@ func main() {
 	}
 
 	p, err := proxy.New(proxy.Config{
-		UpstreamURL: *upstreamURL,
-		CloudURL:    *cloudURL,
+		UpstreamURL:          *upstreamURL,
+		OpenAIUpstreamURL:    *openaiUpstream,
+		AnthropicUpstreamURL: *anthropicUpstream,
+		GeminiUpstreamURL:    *geminiUpstream,
+		CloudURL:             *cloudURL,
 		APIKey:      *apiKey,
 		Policy:      pol,
 		AuditFile:   *auditFile,

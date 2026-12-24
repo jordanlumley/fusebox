@@ -14,18 +14,29 @@ type ModelPrice struct {
 
 // Catalog holds 2026 per-1M input/output token pricing across major LLM providers and local models.
 var Catalog = map[string]ModelPrice{
-	"gpt-4o":            {Provider: "openai", InputPer1MUSD: 2.50, OutputPer1MUSD: 10.00},
-	"gpt-4o-mini":       {Provider: "openai", InputPer1MUSD: 0.15, OutputPer1MUSD: 0.60},
-	"gpt-4.1":           {Provider: "openai", InputPer1MUSD: 2.00, OutputPer1MUSD: 8.00},
-	"gpt-4.1-mini":      {Provider: "openai", InputPer1MUSD: 0.40, OutputPer1MUSD: 1.60},
-	"o3-mini":           {Provider: "openai", InputPer1MUSD: 1.10, OutputPer1MUSD: 4.40},
-	"claude-sonnet-4":   {Provider: "anthropic", InputPer1MUSD: 3.00, OutputPer1MUSD: 15.00},
-	"claude-3-7-sonnet": {Provider: "anthropic", InputPer1MUSD: 3.00, OutputPer1MUSD: 15.00},
-	"claude-3-5-haiku":  {Provider: "anthropic", InputPer1MUSD: 0.80, OutputPer1MUSD: 4.00},
-	"claude-opus-4":     {Provider: "anthropic", InputPer1MUSD: 15.00, OutputPer1MUSD: 75.00},
-	"gemini-2.5-pro":    {Provider: "google", InputPer1MUSD: 1.25, OutputPer1MUSD: 10.00},
-	"gemini-2.5-flash":  {Provider: "google", InputPer1MUSD: 0.15, OutputPer1MUSD: 0.60},
-	"qwen2.5:14b":       {Provider: "ollama", InputPer1MUSD: 0.00, OutputPer1MUSD: 0.00},
+	"gpt-5":                 {Provider: "openai", InputPer1MUSD: 1.25, OutputPer1MUSD: 10.00},
+	"gpt-5-mini":            {Provider: "openai", InputPer1MUSD: 0.25, OutputPer1MUSD: 2.00},
+	"gpt-4o":                {Provider: "openai", InputPer1MUSD: 2.50, OutputPer1MUSD: 10.00},
+	"gpt-4o-mini":           {Provider: "openai", InputPer1MUSD: 0.15, OutputPer1MUSD: 0.60},
+	"gpt-4.1":               {Provider: "openai", InputPer1MUSD: 2.00, OutputPer1MUSD: 8.00},
+	"gpt-4.1-mini":          {Provider: "openai", InputPer1MUSD: 0.40, OutputPer1MUSD: 1.60},
+	"gpt-4.1-nano":          {Provider: "openai", InputPer1MUSD: 0.10, OutputPer1MUSD: 0.40},
+	"o3":                    {Provider: "openai", InputPer1MUSD: 2.00, OutputPer1MUSD: 8.00},
+	"o3-mini":               {Provider: "openai", InputPer1MUSD: 1.10, OutputPer1MUSD: 4.40},
+	"o4-mini":               {Provider: "openai", InputPer1MUSD: 1.10, OutputPer1MUSD: 4.40},
+	"claude-opus-4-1":       {Provider: "anthropic", InputPer1MUSD: 15.00, OutputPer1MUSD: 75.00},
+	"claude-opus-4":         {Provider: "anthropic", InputPer1MUSD: 15.00, OutputPer1MUSD: 75.00},
+	"claude-sonnet-4-5":     {Provider: "anthropic", InputPer1MUSD: 3.00, OutputPer1MUSD: 15.00},
+	"claude-sonnet-4":       {Provider: "anthropic", InputPer1MUSD: 3.00, OutputPer1MUSD: 15.00},
+	"claude-3-7-sonnet":     {Provider: "anthropic", InputPer1MUSD: 3.00, OutputPer1MUSD: 15.00},
+	"claude-3-5-sonnet":     {Provider: "anthropic", InputPer1MUSD: 3.00, OutputPer1MUSD: 15.00},
+	"claude-3-5-haiku":      {Provider: "anthropic", InputPer1MUSD: 0.80, OutputPer1MUSD: 4.00},
+	"gemini-2.5-pro":        {Provider: "google", InputPer1MUSD: 1.25, OutputPer1MUSD: 10.00},
+	"gemini-2.5-flash":      {Provider: "google", InputPer1MUSD: 0.15, OutputPer1MUSD: 0.60},
+	"gemini-2.5-flash-lite": {Provider: "google", InputPer1MUSD: 0.075, OutputPer1MUSD: 0.30},
+	"gemini-2.0-flash":      {Provider: "google", InputPer1MUSD: 0.10, OutputPer1MUSD: 0.40},
+	"gemini-1.5-pro":        {Provider: "google", InputPer1MUSD: 1.25, OutputPer1MUSD: 5.00},
+	"qwen2.5:14b":           {Provider: "ollama", InputPer1MUSD: 0.00, OutputPer1MUSD: 0.00},
 }
 
 var defaultFallbackPrice = ModelPrice{
@@ -109,6 +120,11 @@ func Lookup(model string) ModelPrice {
 	// Strip trailing tags like Bedrock :0 or OpenRouter :extended / :nitro.
 	if idx := strings.IndexByte(norm, ':'); idx != -1 {
 		norm = norm[:idx]
+	}
+
+	// Normalize OpenRouter dot-notation Claude versions (e.g. claude-3.5-sonnet -> claude-3-5-sonnet).
+	if strings.HasPrefix(norm, "claude-") && strings.Contains(norm, ".") {
+		norm = strings.ReplaceAll(norm, ".", "-")
 	}
 
 	if p, ok := Catalog[norm]; ok {

@@ -32,6 +32,7 @@ type StreamSummary struct {
 	CompletionTokens int
 	OutputChars      int
 	TotalBytes       int
+	ResponsePreview  string
 	ToolCalls        []StreamToolCall
 	Blocked          bool
 	TripError        *fuses.TripError

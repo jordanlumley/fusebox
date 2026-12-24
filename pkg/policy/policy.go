@@ -60,6 +60,7 @@ func DefaultPolicy() Policy {
 			ProviderFallbacks: map[string]string{
 				"openai":    "gpt-4o-mini",
 				"anthropic": "claude-3-5-haiku",
+				"google":    "gemini-2.5-flash",
 			},
 		},
 		DLP: DLPConfig{
@@ -373,6 +374,11 @@ func ParseYAML(data []byte) (Policy, error) {
 					if currentScope.LoopDetection == nil {
 						currentScope.LoopDetection = &LoopDetectionConfig{}
 					}
+				case "dlp":
+					subSection = "scope_dlp"
+					if currentScope.DLP == nil {
+						currentScope.DLP = &DLPConfig{}
+					}
 				case "tools":
 					subSection = "scope_tools"
 				default:
@@ -390,21 +396,29 @@ func ParseYAML(data []byte) (Policy, error) {
 					}
 					switch k {
 					case "max_usd_per_run":
-						if f, err := strconv.ParseFloat(v, 64); err == nil {
-							currentScope.Limits.MaxUSDPerRun = f
+						f, err := strconv.ParseFloat(v, 64)
+						if err != nil {
+							return Policy{}, fmt.Errorf("line %d: invalid scope max_usd_per_run: %w", lineNum+1, err)
 						}
+						currentScope.Limits.MaxUSDPerRun = f
 					case "max_usd_per_minute":
-						if f, err := strconv.ParseFloat(v, 64); err == nil {
-							currentScope.Limits.MaxUSDPerMinute = f
+						f, err := strconv.ParseFloat(v, 64)
+						if err != nil {
+							return Policy{}, fmt.Errorf("line %d: invalid scope max_usd_per_minute: %w", lineNum+1, err)
 						}
+						currentScope.Limits.MaxUSDPerMinute = f
 					case "max_turns_per_run":
-						if n, err := strconv.Atoi(v); err == nil {
-							currentScope.Limits.MaxTurnsPerRun = n
+						n, err := strconv.Atoi(v)
+						if err != nil {
+							return Policy{}, fmt.Errorf("line %d: invalid scope max_turns_per_run: %w", lineNum+1, err)
 						}
+						currentScope.Limits.MaxTurnsPerRun = n
 					case "max_tokens_per_run":
-						if n, err := strconv.Atoi(v); err == nil {
-							currentScope.Limits.MaxTokensPerRun = n
+						n, err := strconv.Atoi(v)
+						if err != nil {
+							return Policy{}, fmt.Errorf("line %d: invalid scope max_tokens_per_run: %w", lineNum+1, err)
 						}
+						currentScope.Limits.MaxTokensPerRun = n
 					}
 				case "scope_loop":
 					k, v, ok := splitKeyVal(trimmed)
@@ -413,17 +427,64 @@ func ParseYAML(data []byte) (Policy, error) {
 					}
 					switch k {
 					case "max_identical_tool_calls":
-						if n, err := strconv.Atoi(v); err == nil {
-							currentScope.LoopDetection.MaxIdenticalToolCalls = n
+						n, err := strconv.Atoi(v)
+						if err != nil {
+							return Policy{}, fmt.Errorf("line %d: invalid scope max_identical_tool_calls: %w", lineNum+1, err)
 						}
+						currentScope.LoopDetection.MaxIdenticalToolCalls = n
 					case "detect_oscillation":
-						if b, err := strconv.ParseBool(strings.ToLower(v)); err == nil {
-							currentScope.LoopDetection.DetectOscillation = b
+						b, err := strconv.ParseBool(strings.ToLower(v))
+						if err != nil {
+							return Policy{}, fmt.Errorf("line %d: invalid scope detect_oscillation: %w", lineNum+1, err)
 						}
+						currentScope.LoopDetection.DetectOscillation = b
 					case "similarity_threshold":
-						if f, err := strconv.ParseFloat(v, 64); err == nil {
-							currentScope.LoopDetection.SimilarityThreshold = f
+						f, err := strconv.ParseFloat(v, 64)
+						if err != nil {
+							return Policy{}, fmt.Errorf("line %d: invalid scope similarity_threshold: %w", lineNum+1, err)
 						}
+						currentScope.LoopDetection.SimilarityThreshold = f
+					}
+				case "scope_dlp":
+					if indent >= 8 && (strings.HasPrefix(trimmed, "- ") || trimmed == "-") {
+						currentScope.DLP.CustomPatterns = append(currentScope.DLP.CustomPatterns, DLPPattern{})
+						rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "-"))
+						if k, v, ok := splitKeyVal(rest); ok {
+							assignDLPPatternField(&currentScope.DLP.CustomPatterns[len(currentScope.DLP.CustomPatterns)-1], k, unquoteYAML(v))
+						}
+						continue
+					}
+					if indent >= 10 && len(currentScope.DLP.CustomPatterns) > 0 {
+						if k, v, ok := splitKeyVal(trimmed); ok {
+							assignDLPPatternField(&currentScope.DLP.CustomPatterns[len(currentScope.DLP.CustomPatterns)-1], k, unquoteYAML(v))
+						}
+						continue
+					}
+					k, v, ok := splitKeyVal(trimmed)
+					if !ok {
+						continue
+					}
+					switch k {
+					case "block_secrets_egress":
+						b, err := strconv.ParseBool(strings.ToLower(v))
+						if err != nil {
+							return Policy{}, fmt.Errorf("line %d: invalid scope block_secrets_egress: %w", lineNum+1, err)
+						}
+						currentScope.DLP.BlockSecretsEgress = b
+					case "redact_pii_in_logs":
+						b, err := strconv.ParseBool(strings.ToLower(v))
+						if err != nil {
+							return Policy{}, fmt.Errorf("line %d: invalid scope redact_pii_in_logs: %w", lineNum+1, err)
+						}
+						currentScope.DLP.RedactPIIInLogs = b
+					case "disable_payload_capture":
+						b, err := strconv.ParseBool(strings.ToLower(v))
+						if err != nil {
+							return Policy{}, fmt.Errorf("line %d: invalid scope disable_payload_capture: %w", lineNum+1, err)
+						}
+						currentScope.DLP.DisablePayloadCapture = b
+					case "custom_patterns":
+						// parsed on subsequent indented lines
 					}
 				case "scope_tools":
 					if strings.HasPrefix(trimmed, "- ") || trimmed == "-" {
@@ -727,6 +788,17 @@ func assignScopeHeaderField(sc *PolicyScope, key, val string) {
 		sc.Tenant = val
 	case "env":
 		sc.Env = val
+	}
+}
+
+func assignDLPPatternField(pat *DLPPattern, key, val string) {
+	switch key {
+	case "name":
+		pat.Name = val
+	case "pattern":
+		pat.Pattern = val
+	case "action":
+		pat.Action = val
 	}
 }
 

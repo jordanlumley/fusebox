@@ -27,8 +27,11 @@ import (
 
 // Config configures the Fusebox Data Plane proxy.
 type Config struct {
-	UpstreamURL       string
-	CloudURL          string
+	UpstreamURL          string
+	OpenAIUpstreamURL    string // Optional provider-specific upstream for /v1/chat/completions & /v1/responses
+	AnthropicUpstreamURL string // Optional provider-specific upstream for /v1/messages
+	GeminiUpstreamURL    string // Optional provider-specific upstream for /v1beta/models/... & /v1/models/...
+	CloudURL             string
 	APIKey            string // Optional Bearer key (proxy:ingest) sent to fusebox-cloud
 	ProxyID           string // Optional stable proxy identifier (defaults to per-process ID)
 	Policy            policy.Policy
@@ -108,6 +111,9 @@ func New(cfg Config) (*Proxy, error) {
 		cfg.UpstreamURL = "http://127.0.0.1:4300"
 	}
 	cfg.UpstreamURL = strings.TrimRight(cfg.UpstreamURL, "/")
+	cfg.OpenAIUpstreamURL = strings.TrimRight(strings.TrimSpace(cfg.OpenAIUpstreamURL), "/")
+	cfg.AnthropicUpstreamURL = strings.TrimRight(strings.TrimSpace(cfg.AnthropicUpstreamURL), "/")
+	cfg.GeminiUpstreamURL = strings.TrimRight(strings.TrimSpace(cfg.GeminiUpstreamURL), "/")
 	cfg.CloudURL = strings.TrimRight(cfg.CloudURL, "/")
 	if cfg.ApprovalTimeout <= 0 {
 		cfg.ApprovalTimeout = 120 * time.Second
@@ -121,13 +127,14 @@ func New(cfg Config) (*Proxy, error) {
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
 		tr := &http.Transport{
-			MaxIdleConns:        128,
-			MaxIdleConnsPerHost: 128,
-			IdleConnTimeout:     90 * time.Second,
+			MaxIdleConns:          128,
+			MaxIdleConnsPerHost:   128,
+			IdleConnTimeout:       90 * time.Second,
+			ResponseHeaderTimeout: 60 * time.Second,
 		}
 		httpClient = &http.Client{
 			Transport: tr,
-			Timeout:   90 * time.Second,
+			Timeout:   0, // Do not abort long-running SSE streams or reasoning models mid-body
 		}
 	}
 
@@ -451,7 +458,7 @@ func (p *Proxy) postEventToCloud(payload CloudEventPayload) {
 // ServeHTTP implements http.Handler.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, X-Fusebox-Run-Id, X-Fusebox-Tenant, X-Fusebox-Agent, X-Fusebox-Env")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key, x-goog-api-key, anthropic-version, anthropic-beta, X-Fusebox-Run-Id, X-Fusebox-Tenant, X-Fusebox-Agent, X-Fusebox-Env")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
@@ -465,7 +472,10 @@ func (p *Proxy) registerRoutes() {
 	p.mux.HandleFunc("GET /readyz", p.handleReadyz)
 	p.mux.Handle("GET /metrics", p.metrics.Handler())
 	p.mux.HandleFunc("POST /v1/chat/completions", p.handleOpenAIChat)
+	p.mux.HandleFunc("POST /v1/responses", p.handleOpenAIResponses)
 	p.mux.HandleFunc("POST /v1/messages", p.handleAnthropicMessages)
+	p.mux.HandleFunc("POST /v1beta/models/", p.handleGeminiGenerate)
+	p.mux.HandleFunc("POST /v1/models/", p.handleGeminiGenerate)
 	p.mux.HandleFunc("POST /mcp", p.handleMCP)
 }
 
@@ -585,7 +595,7 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 
 	// SSE Streaming Pass-Through Accounting & Tool-Call Enforcement
 	if strings.Contains(strings.ToLower(upstreamResp.Header.Get("Content-Type")), "text/event-stream") {
-		p.streamProviderPassthrough(r.Context(), w, upstreamResp, "openai", runID, tenant, agent, env, effectiveModel, len(forwardBody), start)
+		p.streamProviderPassthrough(r.Context(), w, upstreamResp, "openai", runID, tenant, agent, env, effectiveModel, len(forwardBody), llmwire.ExtractPromptPreview(forwardBody, "openai", llmwire.DefaultPayloadPreviewLimit), start)
 		return
 	}
 
@@ -704,7 +714,7 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(editedBody)
 }
 
-func (p *Proxy) streamProviderPassthrough(ctx context.Context, w http.ResponseWriter, upstreamResp *http.Response, provider, runID, tenant, agent, env, model string, reqBytes int, start time.Time) {
+func (p *Proxy) streamProviderPassthrough(ctx context.Context, w http.ResponseWriter, upstreamResp *http.Response, provider, runID, tenant, agent, env, model string, reqBytes int, promptPreview string, start time.Time) {
 	p.metrics.IncCounter("fusebox_proxy_streaming_requests_total", map[string]string{"provider": provider}, 1)
 
 	gate := func(tc StreamToolCall) StreamToolCallDecision {
@@ -728,9 +738,14 @@ func (p *Proxy) streamProviderPassthrough(ctx context.Context, w http.ResponseWr
 	}
 
 	var sum StreamSummary
-	if provider == "anthropic" {
+	switch provider {
+	case "anthropic":
 		sum = relayAnthropicSSE(w, upstreamResp.StatusCode, upstreamResp.Body, model, gate)
-	} else {
+	case "openai_responses":
+		sum = llmwire.RelayOpenAIResponsesSSE(w, upstreamResp.StatusCode, upstreamResp.Body, model, gate)
+	case "gemini":
+		sum = llmwire.RelayGeminiSSE(w, upstreamResp.StatusCode, upstreamResp.Body, model, gate)
+	default:
 		sum = relayOpenAISSE(w, upstreamResp.StatusCode, upstreamResp.Body, model, gate)
 	}
 	if sum.Model != "" {
@@ -751,9 +766,14 @@ func (p *Proxy) streamProviderPassthrough(ctx context.Context, w http.ResponseWr
 	}
 
 	var firstToolName, firstToolArgs string
-	if len(sum.ToolCalls) > 0 {
-		firstToolName = sum.ToolCalls[0].Name
-		firstToolArgs = policy.CanonicalizeJSON(sum.ToolCalls[0].ArgsJSON)
+	recordedCalls := make([]protocol.RecordedToolCall, 0, len(sum.ToolCalls))
+	for _, tc := range sum.ToolCalls {
+		canon := policy.CanonicalizeJSON(tc.ArgsJSON)
+		if firstToolName == "" {
+			firstToolName = tc.Name
+			firstToolArgs = canon
+		}
+		recordedCalls = append(recordedCalls, protocol.RecordedToolCall{ID: tc.ID, Name: tc.Name, Args: canon})
 	}
 
 	turnStatus := "streamed"
@@ -780,6 +800,9 @@ func (p *Proxy) streamProviderPassthrough(ctx context.Context, w http.ResponseWr
 		LatencyMs:        time.Since(start).Milliseconds(),
 		ToolName:         firstToolName,
 		ToolArgs:         firstToolArgs,
+		ToolCalls:        recordedCalls,
+		PromptPreview:    promptPreview,
+		ResponsePreview:  sum.ResponsePreview,
 		Kind:             "llm_response",
 		Status:           turnStatus,
 		Message:          turnMsg,
@@ -868,7 +891,7 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 	defer upstreamResp.Body.Close()
 
 	if strings.Contains(strings.ToLower(upstreamResp.Header.Get("Content-Type")), "text/event-stream") {
-		p.streamProviderPassthrough(r.Context(), w, upstreamResp, "anthropic", runID, tenant, agent, env, effectiveModel, len(forwardBody), start)
+		p.streamProviderPassthrough(r.Context(), w, upstreamResp, "anthropic", runID, tenant, agent, env, effectiveModel, len(forwardBody), llmwire.ExtractPromptPreview(forwardBody, "anthropic", llmwire.DefaultPayloadPreviewLimit), start)
 		return
 	}
 
@@ -1046,7 +1069,7 @@ func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	upstreamResp, err := p.forwardUpstream(r.Context(), r, "/mcp", forwardBody)
+	upstreamResp, err := p.forwardProviderUpstream(r.Context(), r, "mcp", "/mcp", forwardBody)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"error": map[string]any{
@@ -1400,14 +1423,45 @@ func (p *Proxy) DecideLocalApproval(id string, dec ApprovalDecision) bool {
 // Upstream Forwarding & JSON Rewriters
 // -----------------------------------------------------------------------------
 
+func (p *Proxy) upstreamURLFor(provider string) string {
+	switch provider {
+	case "anthropic":
+		if p.cfg.AnthropicUpstreamURL != "" {
+			return p.cfg.AnthropicUpstreamURL
+		}
+	case "gemini", "google":
+		if p.cfg.GeminiUpstreamURL != "" {
+			return p.cfg.GeminiUpstreamURL
+		}
+	case "openai":
+		if p.cfg.OpenAIUpstreamURL != "" {
+			return p.cfg.OpenAIUpstreamURL
+		}
+	}
+	return p.cfg.UpstreamURL
+}
+
 func (p *Proxy) forwardUpstream(ctx context.Context, orig *http.Request, path string, body []byte) (*http.Response, error) {
-	targetURL := p.cfg.UpstreamURL + path
+	provider := "openai"
+	if strings.HasPrefix(path, "/v1/messages") {
+		provider = "anthropic"
+	} else if strings.Contains(path, "/models/") {
+		provider = "gemini"
+	}
+	return p.forwardProviderUpstream(ctx, orig, provider, path, body)
+}
+
+func (p *Proxy) forwardProviderUpstream(ctx context.Context, orig *http.Request, provider, path string, body []byte) (*http.Response, error) {
+	targetURL := p.upstreamURLFor(provider) + path
+	if orig != nil && orig.URL != nil && orig.URL.RawQuery != "" {
+		targetURL += "?" + orig.URL.RawQuery
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	for _, hdr := range []string{"Authorization", "x-api-key", "anthropic-version", "anthropic-beta"} {
+	for _, hdr := range []string{"Authorization", "x-api-key", "x-goog-api-key", "anthropic-version", "anthropic-beta"} {
 		for _, v := range orig.Header.Values(hdr) {
 			if v != "" {
 				req.Header.Add(hdr, v)

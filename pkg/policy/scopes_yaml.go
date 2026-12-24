@@ -73,14 +73,23 @@ func ResolveForContext(base Policy, agent, tenant, env string) Policy {
 			if sc.LoopDetection.MaxIdenticalToolCalls > 0 {
 				eff.LoopDetection.MaxIdenticalToolCalls = sc.LoopDetection.MaxIdenticalToolCalls
 			}
-			eff.LoopDetection.DetectOscillation = sc.LoopDetection.DetectOscillation
+			if sc.LoopDetection.DetectOscillation {
+				eff.LoopDetection.DetectOscillation = true
+			}
 			if sc.LoopDetection.SimilarityThreshold > 0 {
 				eff.LoopDetection.SimilarityThreshold = sc.LoopDetection.SimilarityThreshold
 			}
 		}
 		if sc.DLP != nil {
-			eff.DLP.BlockSecretsEgress = sc.DLP.BlockSecretsEgress
-			eff.DLP.RedactPIIInLogs = sc.DLP.RedactPIIInLogs
+			if sc.DLP.BlockSecretsEgress {
+				eff.DLP.BlockSecretsEgress = true
+			}
+			if sc.DLP.RedactPIIInLogs {
+				eff.DLP.RedactPIIInLogs = true
+			}
+			if sc.DLP.DisablePayloadCapture {
+				eff.DLP.DisablePayloadCapture = true
+			}
 			if len(sc.DLP.CustomPatterns) > 0 {
 				eff.DLP.CustomPatterns = append(eff.DLP.CustomPatterns, sc.DLP.CustomPatterns...)
 			}
@@ -196,6 +205,30 @@ func FormatYAML(p Policy) string {
 				fmt.Fprintf(&b, "      detect_oscillation: %t\n", sc.LoopDetection.DetectOscillation)
 				if sc.LoopDetection.SimilarityThreshold > 0 {
 					fmt.Fprintf(&b, "      similarity_threshold: %s\n", formatFloat(sc.LoopDetection.SimilarityThreshold))
+				}
+			}
+			if sc.DLP != nil {
+				b.WriteString("    dlp:\n")
+				if sc.DLP.BlockSecretsEgress {
+					b.WriteString("      block_secrets_egress: true\n")
+				}
+				if sc.DLP.RedactPIIInLogs {
+					b.WriteString("      redact_pii_in_logs: true\n")
+				}
+				if sc.DLP.DisablePayloadCapture {
+					b.WriteString("      disable_payload_capture: true\n")
+				}
+				if len(sc.DLP.CustomPatterns) > 0 {
+					b.WriteString("      custom_patterns:\n")
+					for _, pat := range sc.DLP.CustomPatterns {
+						fmt.Fprintf(&b, "        - name: %s\n", quoteYAML(pat.Name))
+						fmt.Fprintf(&b, "          pattern: %s\n", quoteYAML(pat.Pattern))
+						action := strings.TrimSpace(pat.Action)
+						if action == "" {
+							action = "block"
+						}
+						fmt.Fprintf(&b, "          action: %s\n", action)
+					}
 				}
 			}
 			if len(sc.Tools) > 0 {
