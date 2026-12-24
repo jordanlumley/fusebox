@@ -79,6 +79,9 @@ type TurnRecordInput struct {
 	ToolName         string
 	ToolArgs         string
 	ToolOutput       string
+	ToolCalls        []protocol.RecordedToolCall
+	PromptPreview    string
+	ResponsePreview  string
 	Kind             string
 	Status           string
 	Message          string
@@ -365,6 +368,12 @@ func ScanSecretsWithPatterns(text string, custom []policy.DLPPattern) (bool, str
 
 // RedactSensitive strips secrets and SSNs from text before storing in logs/traces.
 func RedactSensitive(text string) string {
+	return RedactSensitiveWithPatterns(text, nil)
+}
+
+// RedactSensitiveWithPatterns strips built-in secrets, SSNs, Luhn-valid credit cards,
+// and custom DLP patterns before storing text in traces/logs.
+func RedactSensitiveWithPatterns(text string, custom []policy.DLPPattern) string {
 	if text == "" {
 		return text
 	}
@@ -379,7 +388,27 @@ func RedactSensitive(text string) string {
 		}
 		return m
 	})
+	out = reCreditCard.ReplaceAllStringFunc(out, func(m string) string {
+		if passesLuhn(m) {
+			return "[REDACTED:CARD]"
+		}
+		return m
+	})
 	out = reSSN.ReplaceAllString(out, "[REDACTED:SSN]")
+	for _, pat := range custom {
+		if strings.TrimSpace(pat.Pattern) == "" {
+			continue
+		}
+		re, err := compileCustomDLP(pat.Pattern)
+		if err != nil {
+			continue
+		}
+		label := strings.ToUpper(strings.TrimSpace(pat.Name))
+		if label == "" {
+			label = "CUSTOM"
+		}
+		out = re.ReplaceAllString(out, "[REDACTED:"+label+"]")
+	}
 	return out
 }
 
@@ -1032,13 +1061,40 @@ func (e *Engine) RecordTurn(in TurnRecordInput) TraceEvent {
 		status = "ok"
 	}
 
+	effPolicy := policy.ResolveForContext(e.policy, rs.summary.Agent, rs.summary.Tenant, rs.summary.Env)
+	promptPrev := in.PromptPreview
+	respPrev := in.ResponsePreview
+	toolArgs := in.ToolArgs
+	toolOut := in.ToolOutput
+	var recordedCalls []protocol.RecordedToolCall
+	if len(in.ToolCalls) > 0 {
+		recordedCalls = make([]protocol.RecordedToolCall, len(in.ToolCalls))
+		copy(recordedCalls, in.ToolCalls)
+	}
+	if effPolicy.DLP.DisablePayloadCapture {
+		promptPrev = ""
+		respPrev = ""
+	}
+	if effPolicy.DLP.RedactPIIInLogs {
+		promptPrev = RedactSensitiveWithPatterns(promptPrev, effPolicy.DLP.CustomPatterns)
+		respPrev = RedactSensitiveWithPatterns(respPrev, effPolicy.DLP.CustomPatterns)
+		toolArgs = RedactSensitiveWithPatterns(toolArgs, effPolicy.DLP.CustomPatterns)
+		toolOut = RedactSensitiveWithPatterns(toolOut, effPolicy.DLP.CustomPatterns)
+		for i := range recordedCalls {
+			recordedCalls[i].Args = RedactSensitiveWithPatterns(recordedCalls[i].Args, effPolicy.DLP.CustomPatterns)
+		}
+	}
+
 	return e.appendEventLocked(rs, TraceEvent{
 		Turn:             rs.summary.Turns,
 		Kind:             kind,
 		Model:            in.Model,
 		ToolName:         in.ToolName,
-		ToolArgs:         in.ToolArgs,
-		ToolOutput:       in.ToolOutput,
+		ToolArgs:         toolArgs,
+		ToolOutput:       toolOut,
+		ToolCalls:        recordedCalls,
+		PromptPreview:    promptPrev,
+		ResponsePreview:  respPrev,
 		PromptTokens:     in.PromptTokens,
 		CompletionTokens: in.CompletionTokens,
 		CostUSD:          roundUSD(in.CostUSD),

@@ -305,6 +305,12 @@ func ParseYAML(data []byte) (Policy, error) {
 					return Policy{}, fmt.Errorf("line %d: invalid redact_pii_in_logs: %w", lineNum+1, err)
 				}
 				p.DLP.RedactPIIInLogs = b
+			case "disable_payload_capture":
+				b, err := strconv.ParseBool(strings.ToLower(val))
+				if err != nil {
+					return Policy{}, fmt.Errorf("line %d: invalid disable_payload_capture: %w", lineNum+1, err)
+				}
+				p.DLP.DisablePayloadCapture = b
 			case "custom_patterns":
 				subSection = "custom_patterns"
 				p.DLP.CustomPatterns = nil

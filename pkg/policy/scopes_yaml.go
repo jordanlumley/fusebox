@@ -135,6 +135,9 @@ func FormatYAML(p Policy) string {
 	b.WriteString("\ndlp:\n")
 	fmt.Fprintf(&b, "  block_secrets_egress: %t\n", p.DLP.BlockSecretsEgress)
 	fmt.Fprintf(&b, "  redact_pii_in_logs: %t\n", p.DLP.RedactPIIInLogs)
+	if p.DLP.DisablePayloadCapture {
+		b.WriteString("  disable_payload_capture: true\n")
+	}
 	if len(p.DLP.CustomPatterns) > 0 {
 		b.WriteString("  custom_patterns:\n")
 		for _, pat := range p.DLP.CustomPatterns {

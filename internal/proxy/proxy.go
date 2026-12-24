@@ -615,13 +615,24 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		promptTok, compTok, costUSD = pricing.EstimateFallback(modelUsed, len(forwardBody), len(respBytes))
 	}
 
-	// Collect tool calls from upstream response
+	// Collect all tool calls (including parallel calls) from upstream response
 	var firstToolName, firstToolArgs string
+	var allRecordedCalls []protocol.RecordedToolCall
 	for _, ch := range respParsed.Choices {
-		if len(ch.Message.ToolCalls) > 0 {
-			firstToolName = ch.Message.ToolCalls[0].Function.Name
-			firstToolArgs = policy.CanonicalizeJSON(ch.Message.ToolCalls[0].Function.Arguments)
-			break
+		for _, tc := range ch.Message.ToolCalls {
+			if tc.Function.Name == "" {
+				continue
+			}
+			canon := policy.CanonicalizeJSON(tc.Function.Arguments)
+			if firstToolName == "" {
+				firstToolName = tc.Function.Name
+				firstToolArgs = canon
+			}
+			allRecordedCalls = append(allRecordedCalls, protocol.RecordedToolCall{
+				ID:   tc.ID,
+				Name: tc.Function.Name,
+				Args: canon,
+			})
 		}
 	}
 
@@ -644,6 +655,9 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		LatencyMs:        latencyMs,
 		ToolName:         firstToolName,
 		ToolArgs:         firstToolArgs,
+		ToolCalls:        allRecordedCalls,
+		PromptPreview:    llmwire.ExtractPromptPreview(forwardBody, "openai", llmwire.DefaultPayloadPreviewLimit),
+		ResponsePreview:  llmwire.ExtractResponsePreview(respBytes, upstreamResp.StatusCode, "openai", llmwire.DefaultPayloadPreviewLimit),
 		Kind:             "llm_response",
 		Status:           turnStatus,
 		Message:          turnMsg,
@@ -886,11 +900,19 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var firstToolName, firstToolArgs string
+	var allRecordedCalls []protocol.RecordedToolCall
 	for _, b := range respParsed.Content {
 		if b.Type == "tool_use" && b.Name != "" {
-			firstToolName = b.Name
-			firstToolArgs = policy.CanonicalizeJSON(string(b.Input))
-			break
+			canon := policy.CanonicalizeJSON(string(b.Input))
+			if firstToolName == "" {
+				firstToolName = b.Name
+				firstToolArgs = canon
+			}
+			allRecordedCalls = append(allRecordedCalls, protocol.RecordedToolCall{
+				ID:   b.ID,
+				Name: b.Name,
+				Args: canon,
+			})
 		}
 	}
 
@@ -913,6 +935,9 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 		LatencyMs:        time.Since(start).Milliseconds(),
 		ToolName:         firstToolName,
 		ToolArgs:         firstToolArgs,
+		ToolCalls:        allRecordedCalls,
+		PromptPreview:    llmwire.ExtractPromptPreview(forwardBody, "anthropic", llmwire.DefaultPayloadPreviewLimit),
+		ResponsePreview:  llmwire.ExtractResponsePreview(respBytes, upstreamResp.StatusCode, "anthropic", llmwire.DefaultPayloadPreviewLimit),
 		Kind:             "llm_response",
 		Status:           turnStatus,
 		Message:          turnMsg,

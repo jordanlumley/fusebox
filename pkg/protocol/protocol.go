@@ -143,11 +143,13 @@ type DLPPattern struct {
 	Action  string `json:"action,omitempty"` // "block" (default) | "redact"
 }
 
-// DLPConfig configures outbound secret egress blocking and PII log redaction.
+// DLPConfig configures outbound secret egress blocking, PII log redaction,
+// and opt-out payload capture for incident autopsy.
 type DLPConfig struct {
-	BlockSecretsEgress bool         `json:"block_secrets_egress"`
-	RedactPIIInLogs    bool         `json:"redact_pii_in_logs"`
-	CustomPatterns     []DLPPattern `json:"custom_patterns,omitempty"`
+	BlockSecretsEgress    bool         `json:"block_secrets_egress"`
+	RedactPIIInLogs       bool         `json:"redact_pii_in_logs"`
+	DisablePayloadCapture bool         `json:"disable_payload_capture,omitempty"`
+	CustomPatterns        []DLPPattern `json:"custom_patterns,omitempty"`
 }
 
 // ToolRule defines a blast-radius policy rule evaluated against intercepted tool calls.
@@ -163,16 +165,27 @@ type ToolRule struct {
 	Reason        string `json:"reason"`
 }
 
+// RecordedToolCall captures an individual tool invocation inside a turn
+// (including parallel multi-tool calls).
+type RecordedToolCall struct {
+	ID   string `json:"id,omitempty"`
+	Name string `json:"name"`
+	Args string `json:"args,omitempty"`
+}
+
 // TraceEvent records a single event in an agent run's lifecycle.
 type TraceEvent struct {
-	Turn             int     `json:"turn"`
-	Kind             string  `json:"kind"` // llm_request | llm_response | tool_call | fuse_trip | approval_requested | approval_resolved | dlp_redacted
-	Model            string  `json:"model,omitempty"`
-	ToolName         string  `json:"tool_name,omitempty"`
-	ToolArgs         string  `json:"tool_args,omitempty"`
-	ToolOutput       string  `json:"tool_output,omitempty"`
-	PromptTokens     int     `json:"prompt_tokens,omitempty"`
-	CompletionTokens int     `json:"completion_tokens,omitempty"`
+	Turn             int                `json:"turn"`
+	Kind             string             `json:"kind"` // llm_request | llm_response | tool_call | fuse_trip | approval_requested | approval_resolved | dlp_redacted
+	Model            string             `json:"model,omitempty"`
+	ToolName         string             `json:"tool_name,omitempty"`
+	ToolArgs         string             `json:"tool_args,omitempty"`
+	ToolOutput       string             `json:"tool_output,omitempty"`
+	ToolCalls        []RecordedToolCall `json:"tool_calls,omitempty"`
+	PromptPreview    string             `json:"prompt_preview,omitempty"`
+	ResponsePreview  string             `json:"response_preview,omitempty"`
+	PromptTokens     int                `json:"prompt_tokens,omitempty"`
+	CompletionTokens int                `json:"completion_tokens,omitempty"`
 	CostUSD          float64 `json:"cost_usd"`
 	LatencyMs        int64   `json:"latency_ms"`
 	Status           string  `json:"status"`
