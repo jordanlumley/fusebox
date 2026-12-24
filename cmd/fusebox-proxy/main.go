@@ -48,6 +48,25 @@ func main() {
 	policyFile := flag.String("policy", envOrDefault("POLICY_FILE", "fusebox.yaml"), "Path to fusebox.yaml policy file")
 	auditFile := flag.String("audit", envOrDefault("AUDIT_FILE", ""), "Optional append-only SHA-256 JSONL audit ledger path")
 	showVersion := flag.Bool("version", false, "Print version and exit")
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, `fusebox-proxy %s — zero-dependency AI agent circuit breaker, Run Receipt CLI & MCP firewall
+
+Usage:
+  fusebox-proxy run [flags] -- <command> [args...]   Wrap an agent command with a hard cap & Run Receipt
+  fusebox-proxy demo [flags]                         Run a zero-key local demo of DLP, holds & loop trips
+  fusebox-proxy [flags]                              Start persistent local / sidecar HTTP proxy
+
+Examples:
+  fusebox-proxy run --budget 2.00 --rehearse -- claude -p "Triage ticket #4812"
+  fusebox-proxy demo --cloud= --skip-approval
+  fusebox-proxy --port 4100 --upstream https://api.openai.com --policy ./fusebox.yaml
+
+Run "fusebox-proxy run --help" or "fusebox-proxy demo --help" for subcommand flags.
+
+Proxy daemon flags:
+`, version)
+		flag.PrintDefaults()
+	}
 	flag.Parse()
 
 	if *showVersion {

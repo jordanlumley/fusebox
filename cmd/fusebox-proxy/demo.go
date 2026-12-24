@@ -188,11 +188,15 @@ func runDemo(ctx context.Context, cfg demoConfig) (demoResult, error) {
 	fmt.Fprintf(cfg.Out, "  [2/3] Approval Hold:     %s (%s)\n", strings.ToUpper(res.Approval.Status), res.Approval.Detail)
 	fmt.Fprintf(cfg.Out, "  [3/3] Runaway Loop:      %s (%s)\n", strings.ToUpper(res.Loop.Status), res.Loop.Detail)
 	fmt.Fprintln(cfg.Out, "")
-	fmt.Fprintln(cfg.Out, "Ready for real traffic? Start fusebox-proxy in live mode:")
+	fmt.Fprintln(cfg.Out, "Ready for real traffic?")
+	fmt.Fprintln(cfg.Out, "  Wrap a single agent run with a cap & Run Receipt:")
+	fmt.Fprintln(cfg.Out, "    fusebox-proxy run --budget 2.00 --rehearse -- <command>")
 	if cloudURL != "" {
-		fmt.Fprintf(cfg.Out, "  fusebox-proxy --port 4100 --upstream https://api.openai.com --cloud %s --api-key $FUSEBOX_API_KEY\n\n", cloudURL)
+		fmt.Fprintln(cfg.Out, "  Or run a persistent proxy synced with Fusebox Cloud:")
+		fmt.Fprintf(cfg.Out, "    fusebox-proxy --port 4100 --upstream https://api.openai.com --cloud %s --api-key $FUSEBOX_API_KEY\n\n", cloudURL)
 	} else {
-		fmt.Fprintln(cfg.Out, "  fusebox-proxy --port 4100 --upstream https://api.openai.com")
+		fmt.Fprintln(cfg.Out, "  Or run a persistent local proxy:")
+		fmt.Fprintln(cfg.Out, "    fusebox-proxy --port 4100 --upstream https://api.openai.com")
 		fmt.Fprintln(cfg.Out, "")
 	}
 

@@ -91,9 +91,12 @@ if curl -fsSL "$URL" -o "${TMP_DIR}/${ASSET}"; then
   fi
   tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR"
   install -m 0755 "${TMP_DIR}/${BINARY}" "${INSTALL_DIR}/${BINARY}"
-  echo "Installed ${BINARY} (${VERSION}) to ${INSTALL_DIR}/${BINARY}"
+  INSTALLED_VER="$("${INSTALL_DIR}/${BINARY}" --version 2>/dev/null || echo "${BINARY} ${VERSION}")"
+  echo "Installed ${INSTALLED_VER} to ${INSTALL_DIR}/${BINARY}"
   warn_path "$INSTALL_DIR"
-  echo "Run: ${BINARY} --version"
+  echo "Quickstart:"
+  echo "  ${BINARY} run --budget 2.00 --rehearse -- <your-agent-command>"
+  echo "  ${BINARY} demo --cloud= --skip-approval"
   exit 0
 fi
 
