@@ -44,6 +44,7 @@ type ToolCallInput struct {
 // PreRequestInput carries metadata for pre-dispatch fuse evaluation.
 type PreRequestInput struct {
 	RunID            string
+	ParentRunID      string
 	Tenant           string
 	Agent            string
 	Env              string
@@ -68,6 +69,7 @@ type ToolDecision struct {
 // TurnRecordInput captures completed turn accounting metrics.
 type TurnRecordInput struct {
 	RunID               string
+	ParentRunID         string
 	Tenant              string
 	Agent               string
 	Env                 string
@@ -110,6 +112,9 @@ type runState struct {
 	hardTripped       bool
 	trippedHTTPStatus int
 	trippedCode       string
+	reservations      map[string]float64
+	reservedUSD       float64
+	resSeq            int64
 	lastActive        time.Time
 }
 
@@ -571,6 +576,9 @@ func (e *Engine) CheckPreRequest(in PreRequestInput) (PreRequestDecision, *TripE
 	if in.Env != "" {
 		rs.summary.Env = in.Env
 	}
+	if in.ParentRunID != "" && in.ParentRunID != in.RunID {
+		rs.summary.ParentRunID = in.ParentRunID
+	}
 	dec := PreRequestDecision{EffectiveModel: in.Model}
 
 	if e.globalKilled {
@@ -590,6 +598,27 @@ func (e *Engine) CheckPreRequest(in PreRequestInput) (PreRequestDecision, *TripE
 			Message: trip.Message,
 		}, "fuse_trip", "kill_switch")
 		return dec, trip
+	}
+
+	if rs.summary.ParentRunID != "" {
+		if parentRS, ok := e.runs[rs.summary.ParentRunID]; ok && parentRS.hardTripped {
+			status := parentRS.trippedHTTPStatus
+			code := parentRS.trippedCode
+			if status == 0 {
+				status = 402
+				code = protocol.ErrCodeBudgetTripped
+			}
+			return dec, &TripError{
+				HTTPStatus: status,
+				Code:       code,
+				Fuse:       parentRS.summary.TrippedFuse,
+				RunID:      rs.summary.RunID,
+				Tenant:     rs.summary.Tenant,
+				SpentUSD:   roundUSD(parentRS.summary.SpentUSD),
+				LimitUSD:   e.policy.Limits.MaxUSDPerRun,
+				Message:    fmt.Sprintf("Parent run %s halted: %s", rs.summary.ParentRunID, parentRS.summary.TrippedReason),
+			}
+		}
 	}
 
 	if rs.hardTripped {
@@ -694,28 +723,39 @@ func (e *Engine) CheckPreRequest(in PreRequestInput) (PreRequestDecision, *TripE
 	estPromptTokens := pricing.EstimateTokensFromBytes(len(in.RawBody))
 	estPromptCost := pricing.EstimateCostUSD(in.Model, estPromptTokens, 0)
 
-	if lim.MaxUSDPerRun > 0 && (rs.summary.SpentUSD >= lim.MaxUSDPerRun || rs.summary.SpentUSD+estPromptCost > lim.MaxUSDPerRun) {
-		msg := fmt.Sprintf("Run %s exceeded max_usd_per_run ($%.2f)", rs.summary.RunID, lim.MaxUSDPerRun)
-		trip := &TripError{
-			HTTPStatus: 402,
-			Code:       protocol.ErrCodeBudgetTripped,
-			Fuse:       "spend_cap",
-			RunID:      rs.summary.RunID,
-			Tenant:     rs.summary.Tenant,
-			SpentUSD:   roundUSD(rs.summary.SpentUSD),
-			LimitUSD:   lim.MaxUSDPerRun,
-			Message:    msg,
+	if lim.MaxUSDPerRun > 0 {
+		budgetTarget := rs
+		if rs.summary.ParentRunID != "" {
+			if parentRS, ok := e.runs[rs.summary.ParentRunID]; ok {
+				budgetTarget = parentRS
+			}
 		}
-		e.tripRunLocked(rs, trip, math.Max(lim.MaxUSDPerRun*4, 25.0))
-		e.appendEventLocked(rs, TraceEvent{
-			Turn:    rs.summary.Turns + 1,
-			Kind:    "fuse_trip",
-			Model:   in.Model,
-			Fuse:    trip.Fuse,
-			Status:  "tripped",
-			Message: msg,
-		}, "fuse_trip", "spend_cap")
-		return dec, trip
+		if budgetTarget.summary.SpentUSD >= lim.MaxUSDPerRun || budgetTarget.summary.SpentUSD+estPromptCost > lim.MaxUSDPerRun {
+			msg := fmt.Sprintf("Run %s exceeded max_usd_per_run ($%.2f)", budgetTarget.summary.RunID, lim.MaxUSDPerRun)
+			trip := &TripError{
+				HTTPStatus: 402,
+				Code:       protocol.ErrCodeBudgetTripped,
+				Fuse:       "spend_cap",
+				RunID:      rs.summary.RunID,
+				Tenant:     rs.summary.Tenant,
+				SpentUSD:   roundUSD(budgetTarget.summary.SpentUSD),
+				LimitUSD:   lim.MaxUSDPerRun,
+				Message:    msg,
+			}
+			e.tripRunLocked(rs, trip, math.Max(lim.MaxUSDPerRun*4, 25.0))
+			if budgetTarget != rs {
+				e.tripRunLocked(budgetTarget, trip, 0)
+			}
+			e.appendEventLocked(rs, TraceEvent{
+				Turn:    rs.summary.Turns + 1,
+				Kind:    "fuse_trip",
+				Model:   in.Model,
+				Fuse:    trip.Fuse,
+				Status:  "tripped",
+				Message: msg,
+			}, "fuse_trip", "spend_cap")
+			return dec, trip
+		}
 	}
 
 	if lim.MaxUSDPerMinute > 0 && velocity >= lim.MaxUSDPerMinute {
@@ -1035,6 +1075,100 @@ func (e *Engine) tripRunLocked(rs *runState, trip *TripError, measuredSaved floa
 	}
 }
 
+// ReserveBudget atomically reserves estimatedUSD against the run's (and optional parent run's)
+// MaxUSDPerRun ceiling before an upstream call is dispatched, preventing parallel subagents from
+// overspending a shared budget under concurrency.
+func (e *Engine) ReserveBudget(runID, parentRunID, tenant, agent, env, model string, estimatedUSD float64) (string, *TripError) {
+	if estimatedUSD < 0 {
+		estimatedUSD = 0
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	rs := e.getOrCreateRunLocked(runID, tenant, agent, model)
+	if env != "" {
+		rs.summary.Env = env
+	}
+	if parentRunID != "" && parentRunID != runID {
+		rs.summary.ParentRunID = parentRunID
+	}
+	effPolicy := policy.ResolveForContext(e.policy, rs.summary.Agent, rs.summary.Tenant, rs.summary.Env)
+	limit := effPolicy.Limits.MaxUSDPerRun
+	if limit <= 0 {
+		return "", nil
+	}
+
+	target := rs
+	if rs.summary.ParentRunID != "" {
+		target = e.getOrCreateRunLocked(rs.summary.ParentRunID, rs.summary.Tenant, rs.summary.Agent, "")
+	}
+
+	projected := roundUSD(target.summary.SpentUSD + target.reservedUSD + estimatedUSD)
+	if target.summary.SpentUSD >= limit || (estimatedUSD > 0 && projected > limit) {
+		msg := fmt.Sprintf("Run %s would exceed shared max_usd_per_run ($%.4f spent + $%.4f reserved + $%.4f est > $%.2f limit)",
+			target.summary.RunID, target.summary.SpentUSD, target.reservedUSD, estimatedUSD, limit)
+		trip := &TripError{
+			HTTPStatus: 402,
+			Code:       protocol.ErrCodeBudgetTripped,
+			Fuse:       "spend_cap",
+			RunID:      rs.summary.RunID,
+			Tenant:     rs.summary.Tenant,
+			SpentUSD:   roundUSD(target.summary.SpentUSD),
+			LimitUSD:   limit,
+			Message:    msg,
+		}
+		e.appendEventLocked(rs, TraceEvent{
+			Turn:    rs.summary.Turns + 1,
+			Kind:    "fuse_trip",
+			Model:   model,
+			Fuse:    "spend_cap",
+			Rule:    "max_usd_per_run",
+			Status:  "blocked",
+			Message: msg,
+		}, "fuse_trip", "budget_reservation")
+		return "", trip
+	}
+	if estimatedUSD == 0 {
+		return "", nil
+	}
+
+	if target.reservations == nil {
+		target.reservations = make(map[string]float64)
+	}
+	target.resSeq++
+	resID := fmt.Sprintf("res-%d", target.resSeq)
+	target.reservations[resID] = estimatedUSD
+	target.reservedUSD = roundUSD(target.reservedUSD + estimatedUSD)
+	return resID, nil
+}
+
+// ReleaseReservation releases a previously acquired pre-call budget reservation.
+func (e *Engine) ReleaseReservation(runID, parentRunID, resID string) {
+	if resID == "" {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	targetID := runID
+	if parentRunID != "" && parentRunID != runID {
+		targetID = parentRunID
+	} else if rs, ok := e.runs[runID]; ok && rs.summary.ParentRunID != "" {
+		targetID = rs.summary.ParentRunID
+	}
+	target, ok := e.runs[targetID]
+	if !ok || target.reservations == nil {
+		return
+	}
+	if amt, exists := target.reservations[resID]; exists {
+		delete(target.reservations, resID)
+		target.reservedUSD = roundUSD(target.reservedUSD - amt)
+		if target.reservedUSD < 0 {
+			target.reservedUSD = 0
+		}
+	}
+}
+
 // RecordTurn records a completed LLM or MCP turn and updates run + tenant accounting.
 func (e *Engine) RecordTurn(in TurnRecordInput) TraceEvent {
 	e.mu.Lock()
@@ -1045,6 +1179,9 @@ func (e *Engine) RecordTurn(in TurnRecordInput) TraceEvent {
 	if in.Env != "" {
 		rs.summary.Env = in.Env
 	}
+	if in.ParentRunID != "" && in.ParentRunID != in.RunID {
+		rs.summary.ParentRunID = in.ParentRunID
+	}
 	// If a prior turn had a recoverable refusal (not hard-tripped), a clean turn returns the run to closed.
 	if !rs.hardTripped && rs.summary.Status == "tripped" && in.Status != "blocked" && in.Status != "tripped" && in.Status != "denied" {
 		rs.summary.Status = "closed"
@@ -1053,11 +1190,31 @@ func (e *Engine) RecordTurn(in TurnRecordInput) TraceEvent {
 	rs.summary.Turns++
 	// Count non-cached-read billable tokens so prompt-cache hits don't exhaust max_tokens_per_run.
 	rs.summary.TotalTokens += in.PromptTokens + in.CacheCreationTokens + in.CompletionTokens
+	rs.summary.UncachedInputTokens += in.PromptTokens
+	rs.summary.CacheCreationTokens += in.CacheCreationTokens
+	rs.summary.CacheReadTokens += in.CacheReadTokens
+	rs.summary.OutputTokens += in.CompletionTokens
 	rs.summary.SpentUSD = roundUSD(rs.summary.SpentUSD + in.CostUSD)
 	if in.CostUSD > 0 {
 		rs.spentWindow = append(rs.spentWindow, spendSample{at: now, usd: in.CostUSD})
 	}
 	e.computeVelocityLocked(rs, now)
+
+	// Roll child subagent spend up into the parent run so shared budget caps & receipts reflect the whole tree.
+	if rs.summary.ParentRunID != "" && rs.summary.ParentRunID != rs.summary.RunID && in.CostUSD > 0 {
+		parentRS := e.getOrCreateRunLocked(rs.summary.ParentRunID, rs.summary.Tenant, rs.summary.Agent, "")
+		parentRS.summary.SpentUSD = roundUSD(parentRS.summary.SpentUSD + in.CostUSD)
+		parentRS.spentWindow = append(parentRS.spentWindow, spendSample{at: now, usd: in.CostUSD})
+		e.computeVelocityLocked(parentRS, now)
+		if parentRS.summary.SubagentSpendUSD == nil {
+			parentRS.summary.SubagentSpendUSD = make(map[string]float64)
+		}
+		childLabel := rs.summary.Agent
+		if childLabel == "" || childLabel == "unnamed-agent" {
+			childLabel = rs.summary.RunID
+		}
+		parentRS.summary.SubagentSpendUSD[childLabel] = roundUSD(parentRS.summary.SubagentSpendUSD[childLabel] + in.CostUSD)
+	}
 
 	ts := e.tenants[rs.summary.Tenant]
 	if ts != nil {
@@ -1119,9 +1276,12 @@ func (e *Engine) RecordTurn(in TurnRecordInput) TraceEvent {
 		ToolCalls:        recordedCalls,
 		PromptPreview:    promptPrev,
 		ResponsePreview:  respPrev,
-		PromptTokens:     in.PromptTokens,
-		CompletionTokens: in.CompletionTokens,
-		CostUSD:          roundUSD(in.CostUSD),
+		PromptTokens:        in.PromptTokens,
+		CacheCreationTokens: in.CacheCreationTokens,
+		CacheReadTokens:     in.CacheReadTokens,
+		CompletionTokens:    in.CompletionTokens,
+		ParentRunID:         rs.summary.ParentRunID,
+		CostUSD:             roundUSD(in.CostUSD),
 		LatencyMs:        in.LatencyMs,
 		Status:           status,
 		Message:          in.Message,
@@ -1311,12 +1471,16 @@ func (e *Engine) DeleteRunsMatching(match func(RunSummary) bool) []string {
 			}
 			rebuilt[tenant] = ts
 		}
-		ts.spentUSD = roundUSD(ts.spentUSD + rs.summary.SpentUSD)
-		if rs.summary.StartedAt == "" || strings.HasPrefix(rs.summary.StartedAt, nowYM) || strings.HasPrefix(rs.summary.UpdatedAt, nowYM) {
-			ts.monthlySpentUSD = roundUSD(ts.monthlySpentUSD + rs.summary.SpentUSD)
-		}
-		if rs.summary.Agent != "" {
-			ts.agentSpend[rs.summary.Agent] = roundUSD(ts.agentSpend[rs.summary.Agent] + rs.summary.SpentUSD)
+		// Skip child runs whose spend is already rolled up into their parent run.
+		isRolledUpChild := rs.summary.ParentRunID != "" && e.runs[rs.summary.ParentRunID] != nil
+		if !isRolledUpChild {
+			ts.spentUSD = roundUSD(ts.spentUSD + rs.summary.SpentUSD)
+			if rs.summary.StartedAt == "" || strings.HasPrefix(rs.summary.StartedAt, nowYM) || strings.HasPrefix(rs.summary.UpdatedAt, nowYM) {
+				ts.monthlySpentUSD = roundUSD(ts.monthlySpentUSD + rs.summary.SpentUSD)
+			}
+			if rs.summary.Agent != "" {
+				ts.agentSpend[rs.summary.Agent] = roundUSD(ts.agentSpend[rs.summary.Agent] + rs.summary.SpentUSD)
+			}
 		}
 		eventSpendSum := 0.0
 		for _, ev := range rs.summary.Events {
@@ -1397,9 +1561,12 @@ func (e *Engine) FinOpsSummary() FinOpsResponse {
 		if rs.summary.Status == "tripped" {
 			a.trippedRuns++
 		}
-		a.spent = roundUSD(a.spent + rs.summary.SpentUSD)
+		isRolledUpChild := rs.summary.ParentRunID != "" && e.runs[rs.summary.ParentRunID] != nil
+		if !isRolledUpChild {
+			a.spent = roundUSD(a.spent + rs.summary.SpentUSD)
+			totalSpent = roundUSD(totalSpent + rs.summary.SpentUSD)
+		}
 		a.saved = roundUSD(a.saved + rs.summary.EstimatedSavedUSD)
-		totalSpent = roundUSD(totalSpent + rs.summary.SpentUSD)
 		totalSaved = roundUSD(totalSaved + rs.summary.EstimatedSavedUSD)
 
 		if rs.summary.Agent != "" {
@@ -1467,6 +1634,12 @@ func cloneRunSummary(s RunSummary) RunSummary {
 	cp := s
 	cp.Events = make([]TraceEvent, len(s.Events))
 	copy(cp.Events, s.Events)
+	if len(s.SubagentSpendUSD) > 0 {
+		cp.SubagentSpendUSD = make(map[string]float64, len(s.SubagentSpendUSD))
+		for k, v := range s.SubagentSpendUSD {
+			cp.SubagentSpendUSD[k] = v
+		}
+	}
 	return cp
 }
 

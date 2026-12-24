@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/jordanlumley/fusebox/pkg/audit"
 	"github.com/jordanlumley/fusebox/pkg/fuses"
 	"github.com/jordanlumley/fusebox/pkg/llmwire"
+	"github.com/jordanlumley/fusebox/pkg/mcpguard"
 	"github.com/jordanlumley/fusebox/pkg/obs"
 	"github.com/jordanlumley/fusebox/pkg/policy"
 	"github.com/jordanlumley/fusebox/pkg/pricing"
@@ -31,18 +33,24 @@ type Config struct {
 	OpenAIUpstreamURL    string // Optional provider-specific upstream for /v1/chat/completions & /v1/responses
 	AnthropicUpstreamURL string // Optional provider-specific upstream for /v1/messages
 	GeminiUpstreamURL    string // Optional provider-specific upstream for /v1beta/models/... & /v1/models/...
+	MCPUpstreamURL       string // Optional dedicated upstream for /mcp JSON-RPC requests
 	CloudURL             string
-	APIKey            string // Optional Bearer key (proxy:ingest) sent to fusebox-cloud
-	ProxyID           string // Optional stable proxy identifier (defaults to per-process ID)
-	Policy            policy.Policy
-	AuditFile         string
-	ApprovalTimeout   time.Duration
-	PolicyBackoffBase time.Duration // Optional initial backoff for policy-stream retries (defaults to 1s)
-	PolicyBackoffMax  time.Duration // Optional max backoff for policy-stream retries (defaults to 30s)
-	HTTPClient        *http.Client
-	Logger            *slog.Logger
-	Metrics           *obs.Registry
-	SyncEvents        bool // If true, sends cloud event updates synchronously (useful in deterministic tests)
+	APIKey               string // Optional Bearer key (proxy:ingest) sent to fusebox-cloud
+	ProxyID              string // Optional stable proxy identifier (defaults to per-process ID)
+	Policy               policy.Policy
+	AuditFile            string
+	ApprovalTimeout      time.Duration
+	PolicyBackoffBase    time.Duration // Optional initial backoff for policy-stream retries (defaults to 1s)
+	PolicyBackoffMax     time.Duration // Optional max backoff for policy-stream retries (defaults to 30s)
+	RehearsalMode        bool          // If true, withholds external MCP tools/call writes and returns structured rehearsal replies
+	RehearsalAllowTools  []string      // Optional glob allowlist of read-only MCP tools still dispatched during RehearsalMode
+	MCPAllowTools        []string      // Optional glob allowlist for MCP tools/list dieting (context token savings)
+	MCPLockFile          string        // Optional path to fusebox.lock SHA-256 MCP tool schema lockfile
+	MCPLockUpdate        bool          // When true with MCPLockFile, writes/updates the lockfile from live tools/list
+	HTTPClient           *http.Client
+	Logger               *slog.Logger
+	Metrics              *obs.Registry
+	SyncEvents           bool // If true, sends cloud event updates synchronously (useful in deterministic tests)
 }
 
 // ApprovalRequest is registered with the Control Plane (or local broker) when a tool requires approval.
@@ -103,6 +111,22 @@ type Proxy struct {
 
 	localMu        sync.Mutex
 	localApprovals map[string]*localApprovalEntry
+
+	mcpGuardMu        sync.Mutex
+	lastMCPDiet       *mcpguard.DietStats
+	lastMCPLockStatus string
+}
+
+// MCPGuardSnapshot returns the most recent MCP tools/list diet stats and lockfile status.
+func (p *Proxy) MCPGuardSnapshot() (*mcpguard.DietStats, string) {
+	p.mcpGuardMu.Lock()
+	defer p.mcpGuardMu.Unlock()
+	var dietCopy *mcpguard.DietStats
+	if p.lastMCPDiet != nil {
+		cp := *p.lastMCPDiet
+		dietCopy = &cp
+	}
+	return dietCopy, p.lastMCPLockStatus
 }
 
 // New creates a new Fusebox Proxy instance.
@@ -114,6 +138,7 @@ func New(cfg Config) (*Proxy, error) {
 	cfg.OpenAIUpstreamURL = strings.TrimRight(strings.TrimSpace(cfg.OpenAIUpstreamURL), "/")
 	cfg.AnthropicUpstreamURL = strings.TrimRight(strings.TrimSpace(cfg.AnthropicUpstreamURL), "/")
 	cfg.GeminiUpstreamURL = strings.TrimRight(strings.TrimSpace(cfg.GeminiUpstreamURL), "/")
+	cfg.MCPUpstreamURL = strings.TrimRight(strings.TrimSpace(cfg.MCPUpstreamURL), "/")
 	cfg.CloudURL = strings.TrimRight(cfg.CloudURL, "/")
 	if cfg.ApprovalTimeout <= 0 {
 		cfg.ApprovalTimeout = 120 * time.Second
@@ -485,7 +510,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if origin := r.Header.Get("Origin"); isAllowedLocalOrigin(origin) {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Vary", "Origin")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key, x-goog-api-key, anthropic-version, anthropic-beta, Mcp-Session-Id, Mcp-Protocol-Version, X-Claude-Code-Session-Id, X-Fusebox-Run-Id, X-Fusebox-Tenant, X-Fusebox-Agent, X-Fusebox-Env")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key, x-goog-api-key, anthropic-version, anthropic-beta, Mcp-Session-Id, Mcp-Protocol-Version, X-Claude-Code-Session-Id, X-Claude-Code-Parent-Session-Id, X-Fusebox-Run-Id, X-Fusebox-Parent-Run-Id, X-Fusebox-Tenant, X-Fusebox-Agent, X-Fusebox-Env")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 	}
 	if r.Method == http.MethodOptions {
@@ -528,7 +553,7 @@ func (p *Proxy) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func extractHeaders(r *http.Request) (runID, tenant, agent, env string) {
+func extractHeadersWithParent(r *http.Request) (runID, parentRunID, tenant, agent, env string) {
 	runID = strings.TrimSpace(r.Header.Get(protocol.HeaderRunID))
 	if runID == "" {
 		if sid := strings.TrimSpace(r.Header.Get("X-Claude-Code-Session-Id")); sid != "" {
@@ -537,6 +562,12 @@ func extractHeaders(r *http.Request) (runID, tenant, agent, env string) {
 			runID = "mcp-" + mcpSid
 		} else {
 			runID = "run-" + randomHex(6)
+		}
+	}
+	parentRunID = strings.TrimSpace(r.Header.Get(protocol.HeaderParentRunID))
+	if parentRunID == "" {
+		if psid := strings.TrimSpace(r.Header.Get("X-Claude-Code-Parent-Session-Id")); psid != "" {
+			parentRunID = "cc-" + psid
 		}
 	}
 	tenant = strings.TrimSpace(r.Header.Get(protocol.HeaderTenant))
@@ -548,7 +579,14 @@ func extractHeaders(r *http.Request) (runID, tenant, agent, env string) {
 		agent = "unnamed-agent"
 	}
 	env = strings.TrimSpace(r.Header.Get(protocol.HeaderEnv))
-	return runID, tenant, agent, env
+	return runID, parentRunID, tenant, agent, env
+}
+
+func estimatePreCallReserveUSD(model string, reqBytes int) float64 {
+	if _, known := pricing.LookupKnown(model); !known {
+		return 0
+	}
+	return pricing.EstimateCostUSD(model, pricing.EstimateTokensFromBytes(reqBytes), 256)
 }
 
 // -----------------------------------------------------------------------------
@@ -562,7 +600,7 @@ type (
 
 func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	runID, tenant, agent, env := extractHeaders(r)
+	runID, parentRunID, tenant, agent, env := extractHeadersWithParent(r)
 	w.Header().Set("X-Fusebox-Run-Id", runID)
 
 	rawBody, err := readBoundedBody(r.Body, maxProxyBodyBytes)
@@ -594,6 +632,7 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 
 	preDec, trip := p.engine.CheckPreRequest(fuses.PreRequestInput{
 		RunID:            runID,
+		ParentRunID:      parentRunID,
 		Tenant:           tenant,
 		Agent:            agent,
 		Env:              env,
@@ -619,6 +658,14 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Fusebox-Downgraded-Model", effectiveModel)
 	}
 
+	resID, resTrip := p.engine.ReserveBudget(runID, parentRunID, tenant, agent, env, effectiveModel, estimatePreCallReserveUSD(effectiveModel, len(forwardBody)))
+	if resTrip != nil {
+		p.emitRunToCloud(runID, nil)
+		writeTripError(w, resTrip)
+		return
+	}
+	defer p.engine.ReleaseReservation(runID, parentRunID, resID)
+
 	upstreamResp, err := p.forwardUpstream(r.Context(), r, "/v1/chat/completions", forwardBody)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{
@@ -633,7 +680,7 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 
 	// SSE Streaming Pass-Through Accounting & Tool-Call Enforcement
 	if strings.Contains(strings.ToLower(upstreamResp.Header.Get("Content-Type")), "text/event-stream") {
-		p.streamProviderPassthrough(r.Context(), w, upstreamResp, "openai", runID, tenant, agent, env, effectiveModel, len(forwardBody), llmwire.ExtractPromptPreview(forwardBody, "openai", llmwire.DefaultPayloadPreviewLimit), start)
+		p.streamProviderPassthrough(r.Context(), w, upstreamResp, "openai", runID, parentRunID, tenant, agent, env, effectiveModel, len(forwardBody), llmwire.ExtractPromptPreview(forwardBody, "openai", llmwire.DefaultPayloadPreviewLimit), start)
 		return
 	}
 
@@ -702,17 +749,18 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ev := p.engine.RecordTurn(fuses.TurnRecordInput{
-		RunID:            runID,
-		Tenant:           tenant,
-		Agent:            agent,
-		Env:              env,
-		Model:            modelUsed,
+		RunID:               runID,
+		ParentRunID:         parentRunID,
+		Tenant:              tenant,
+		Agent:               agent,
+		Env:                 env,
+		Model:               modelUsed,
 		PromptTokens:        promptTok,
 		CacheCreationTokens: cacheCreateTok,
 		CacheReadTokens:     cacheReadTok,
 		CompletionTokens:    compTok,
 		CostUSD:             costUSD,
-		LatencyMs:        latencyMs,
+		LatencyMs:           latencyMs,
 		ToolName:         firstToolName,
 		ToolArgs:         firstToolArgs,
 		ToolCalls:        allRecordedCalls,
@@ -767,7 +815,7 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(editedBody)
 }
 
-func (p *Proxy) streamProviderPassthrough(ctx context.Context, w http.ResponseWriter, upstreamResp *http.Response, provider, runID, tenant, agent, env, model string, reqBytes int, promptPreview string, start time.Time) {
+func (p *Proxy) streamProviderPassthrough(ctx context.Context, w http.ResponseWriter, upstreamResp *http.Response, provider, runID, parentRunID, tenant, agent, env, model string, reqBytes int, promptPreview string, start time.Time) {
 	p.metrics.IncCounter("fusebox_proxy_streaming_requests_total", map[string]string{"provider": provider}, 1)
 
 	gate := func(tc StreamToolCall) StreamToolCallDecision {
@@ -849,8 +897,9 @@ func (p *Proxy) streamProviderPassthrough(ctx context.Context, w http.ResponseWr
 	}
 
 	ev := p.engine.RecordTurn(fuses.TurnRecordInput{
-		RunID:            runID,
-		Tenant:           tenant,
+		RunID:               runID,
+		ParentRunID:         parentRunID,
+		Tenant:              tenant,
 		Agent:            agent,
 		Env:              env,
 		Model:            model,
@@ -885,7 +934,7 @@ type (
 
 func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	runID, tenant, agent, env := extractHeaders(r)
+	runID, parentRunID, tenant, agent, env := extractHeadersWithParent(r)
 	w.Header().Set("X-Fusebox-Run-Id", runID)
 
 	rawBody, err := readBoundedBody(r.Body, maxProxyBodyBytes)
@@ -919,6 +968,7 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 
 	preDec, trip := p.engine.CheckPreRequest(fuses.PreRequestInput{
 		RunID:            runID,
+		ParentRunID:      parentRunID,
 		Tenant:           tenant,
 		Agent:            agent,
 		Env:              env,
@@ -944,6 +994,14 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 		w.Header().Set("X-Fusebox-Downgraded-Model", effectiveModel)
 	}
 
+	resID, resTrip := p.engine.ReserveBudget(runID, parentRunID, tenant, agent, env, effectiveModel, estimatePreCallReserveUSD(effectiveModel, len(forwardBody)))
+	if resTrip != nil {
+		p.emitRunToCloud(runID, nil)
+		writeTripError(w, resTrip)
+		return
+	}
+	defer p.engine.ReleaseReservation(runID, parentRunID, resID)
+
 	upstreamResp, err := p.forwardUpstream(r.Context(), r, "/v1/messages", forwardBody)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{
@@ -957,7 +1015,7 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 	defer upstreamResp.Body.Close()
 
 	if strings.Contains(strings.ToLower(upstreamResp.Header.Get("Content-Type")), "text/event-stream") {
-		p.streamProviderPassthrough(r.Context(), w, upstreamResp, "anthropic", runID, tenant, agent, env, effectiveModel, len(forwardBody), llmwire.ExtractPromptPreview(forwardBody, "anthropic", llmwire.DefaultPayloadPreviewLimit), start)
+		p.streamProviderPassthrough(r.Context(), w, upstreamResp, "anthropic", runID, parentRunID, tenant, agent, env, effectiveModel, len(forwardBody), llmwire.ExtractPromptPreview(forwardBody, "anthropic", llmwire.DefaultPayloadPreviewLimit), start)
 		return
 	}
 
@@ -1019,17 +1077,18 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 	}
 
 	ev := p.engine.RecordTurn(fuses.TurnRecordInput{
-		RunID:            runID,
-		Tenant:           tenant,
-		Agent:            agent,
-		Env:              env,
-		Model:            modelUsed,
+		RunID:               runID,
+		ParentRunID:         parentRunID,
+		Tenant:              tenant,
+		Agent:               agent,
+		Env:                 env,
+		Model:               modelUsed,
 		PromptTokens:        promptTok,
 		CacheCreationTokens: cacheCreateTok,
 		CacheReadTokens:     cacheReadTok,
 		CompletionTokens:    compTok,
 		CostUSD:             costUSD,
-		LatencyMs:        time.Since(start).Milliseconds(),
+		LatencyMs:           time.Since(start).Milliseconds(),
 		ToolName:         firstToolName,
 		ToolArgs:         firstToolArgs,
 		ToolCalls:        allRecordedCalls,
@@ -1090,7 +1149,7 @@ type mcpRequest = llmwire.MCPRequest
 
 func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	runID, tenant, agent, env := extractHeaders(r)
+	runID, parentRunID, tenant, agent, env := extractHeadersWithParent(r)
 	w.Header().Set("X-Fusebox-Run-Id", runID)
 
 	rawBody, err := readBoundedBody(r.Body, maxProxyBodyBytes)
@@ -1104,12 +1163,13 @@ func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_, trip := p.engine.CheckPreRequest(fuses.PreRequestInput{
-		RunID:   runID,
-		Tenant:  tenant,
-		Agent:   agent,
-		Env:     env,
-		Model:   "mcp",
-		RawBody: string(rawBody),
+		RunID:       runID,
+		ParentRunID: parentRunID,
+		Tenant:      tenant,
+		Agent:       agent,
+		Env:         env,
+		Model:       "mcp",
+		RawBody:     string(rawBody),
 	})
 	if trip != nil {
 		p.emitRunToCloud(runID, nil)
@@ -1127,6 +1187,50 @@ func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 	if parsed.Method == "tools/call" && parsed.Params.Name != "" {
 		toolName = parsed.Params.Name
 		argsStr = policy.CanonicalizeJSON(string(parsed.Params.Arguments))
+
+		// Local no-write rehearsal mode: evaluate active policy, withhold external write dispatch,
+		// and return a structured JSON-RPC 2.0 rehearsal reply unless tool is explicitly allowlisted.
+		if p.cfg.RehearsalMode && !mcpguard.MatchesAny(toolName, p.cfg.RehearsalAllowTools) {
+			pol, _ := p.engine.Policy()
+			effPol := policy.ResolveForContext(pol, agent, tenant, env)
+			wouldAction, matchedRule := policy.EvaluateToolCall(effPol, toolName, argsStr)
+			ruleNote := ""
+			if matchedRule != nil && matchedRule.Name != "" {
+				ruleNote = " (" + matchedRule.Name + ")"
+			}
+			msg := fmt.Sprintf("Rehearsed MCP %s without dispatch (active policy: %s%s)", toolName, wouldAction, ruleNote)
+			ev := p.engine.RecordTurn(fuses.TurnRecordInput{
+				RunID:       runID,
+				ParentRunID: parentRunID,
+				Tenant:      tenant,
+				Agent:       agent,
+				Env:         env,
+				Model:       "mcp",
+				LatencyMs:   time.Since(start).Milliseconds(),
+				ToolName:    toolName,
+				ToolArgs:    argsStr,
+				Kind:        "tool_call",
+				Status:      "rehearsed",
+				Message:     msg,
+			})
+			p.emitRunToCloud(runID, &ev)
+			w.Header().Set("X-Fusebox-Decision", "REHEARSED")
+			writeJSON(w, http.StatusOK, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      parsed.ID,
+				"result": map[string]any{
+					"content": []map[string]any{
+						{
+							"type": "text",
+							"text": fmt.Sprintf("[FUSEBOX REHEARSAL — NOT EXECUTED] Would call %s with %s (active policy: %s%s)", toolName, argsStr, wouldAction, ruleNote),
+						},
+					},
+					"_fusebox_rehearsal": true,
+					"would_policy":       wouldAction,
+				},
+			})
+			return
+		}
 
 		tDec, tTrip := p.engine.CheckToolCall(runID, tenant, agent, "", toolName, argsStr)
 		if tTrip != nil {
@@ -1171,6 +1275,58 @@ func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// MCP tools/list SHA-256 schema drift pinning (fusebox.lock) and context-saving allowlist dieting.
+	if parsed.Method == "tools/list" && upstreamResp.StatusCode >= 200 && upstreamResp.StatusCode < 300 {
+		if strings.TrimSpace(p.cfg.MCPLockFile) != "" {
+			drift, lockErr := mcpguard.VerifyOrUpdateLock(respBytes, p.cfg.MCPLockFile, p.cfg.MCPLockUpdate)
+			if lockErr != nil {
+				p.mcpGuardMu.Lock()
+				p.lastMCPLockStatus = "error: " + lockErr.Error()
+				p.mcpGuardMu.Unlock()
+				writeTripError(w, &fuses.TripError{
+					HTTPStatus: http.StatusConflict,
+					Code:       protocol.ErrCodeMCPSchemaDrift,
+					Fuse:       "blast_radius",
+					RunID:      runID,
+					Rule:       "mcp-lockfile",
+					Message:    fmt.Sprintf("MCP lockfile verification failed: %v", lockErr),
+				})
+				return
+			}
+			if drift.HasDrift() {
+				p.mcpGuardMu.Lock()
+				p.lastMCPLockStatus = "DRIFT BLOCKED (" + drift.Summary() + ")"
+				p.mcpGuardMu.Unlock()
+				writeTripError(w, &fuses.TripError{
+					HTTPStatus: http.StatusConflict,
+					Code:       protocol.ErrCodeMCPSchemaDrift,
+					Fuse:       "blast_radius",
+					RunID:      runID,
+					Rule:       "mcp-lockfile",
+					Message:    fmt.Sprintf("Blocked MCP tools/list schema drift against %s (%s)", p.cfg.MCPLockFile, drift.Summary()),
+				})
+				return
+			}
+			p.mcpGuardMu.Lock()
+			if drift.Updated {
+				p.lastMCPLockStatus = fmt.Sprintf("updated (%d tools pinned)", drift.ToolCount)
+			} else {
+				p.lastMCPLockStatus = fmt.Sprintf("verified (%d tools)", drift.ToolCount)
+			}
+			p.mcpGuardMu.Unlock()
+		}
+		if len(p.cfg.MCPAllowTools) > 0 {
+			if slimmed, diet, dietErr := mcpguard.FilterToolsList(respBytes, p.cfg.MCPAllowTools); dietErr == nil && diet.OriginalTools > 0 {
+				respBytes = slimmed
+				p.mcpGuardMu.Lock()
+				cp := diet
+				p.lastMCPDiet = &cp
+				p.mcpGuardMu.Unlock()
+				w.Header().Set("X-Fusebox-MCP-Tools-Filtered", fmt.Sprintf("%d/%d", diet.AllowedTools, diet.OriginalTools))
+			}
+		}
+	}
+
 	mcpStatus := "ok"
 	if upstreamResp.StatusCode >= 400 {
 		mcpStatus = fmt.Sprintf("http_%d", upstreamResp.StatusCode)
@@ -1179,17 +1335,18 @@ func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ev := p.engine.RecordTurn(fuses.TurnRecordInput{
-		RunID:      runID,
-		Tenant:     tenant,
-		Agent:      agent,
-		Env:        env,
-		Model:      "mcp",
-		LatencyMs:  time.Since(start).Milliseconds(),
-		ToolName:   toolName,
-		ToolArgs:   argsStr,
-		ToolOutput: truncateStr(string(respBytes), 400),
-		Kind:       "tool_call",
-		Status:     mcpStatus,
+		RunID:       runID,
+		ParentRunID: parentRunID,
+		Tenant:      tenant,
+		Agent:       agent,
+		Env:         env,
+		Model:       "mcp",
+		LatencyMs:   time.Since(start).Milliseconds(),
+		ToolName:    toolName,
+		ToolArgs:    argsStr,
+		ToolOutput:  truncateStr(string(respBytes), 400),
+		Kind:        "tool_call",
+		Status:      mcpStatus,
 	})
 	p.emitRunToCloud(runID, &ev)
 
@@ -1543,6 +1700,10 @@ func (p *Proxy) upstreamURLFor(provider string) string {
 		if p.cfg.OpenAIUpstreamURL != "" {
 			return p.cfg.OpenAIUpstreamURL
 		}
+	case "mcp":
+		if p.cfg.MCPUpstreamURL != "" {
+			return p.cfg.MCPUpstreamURL
+		}
 	}
 	return p.cfg.UpstreamURL
 }
@@ -1580,7 +1741,13 @@ var proxyHopByHopHeaders = map[string]struct{}{
 }
 
 func (p *Proxy) forwardProviderUpstream(ctx context.Context, orig *http.Request, provider, path string, body []byte) (*http.Response, error) {
-	targetURL := p.upstreamURLFor(provider) + path
+	base := p.upstreamURLFor(provider)
+	targetURL := base + path
+	if provider == "mcp" {
+		if u, err := url.Parse(base); err == nil && u.Path != "" && u.Path != "/" {
+			targetURL = base
+		}
+	}
 	if orig != nil && orig.URL != nil && orig.URL.RawQuery != "" {
 		targetURL += "?" + orig.URL.RawQuery
 	}

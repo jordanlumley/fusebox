@@ -1,0 +1,79 @@
+name: "Fusebox Agent Run Receipt & Budget Cap"
+description: "Wrap any unattended AI agent command with an inline zero-dependency Go proxy, strict dollar cap, optional no-write rehearsal, and automatic Job Summary Run Receipt."
+branding:
+  icon: "shield"
+  color: "orange"
+
+inputs:
+  command:
+    description: "Shell command to execute through Fusebox (e.g. 'claude -p ...' or 'python agent.py')"
+    required: true
+  budget:
+    description: "Maximum USD spend allowed for the run and all child subagents (e.g. '2.00')"
+    required: false
+    default: "2.00"
+  policy:
+    description: "Optional path to fusebox.yaml policy file"
+    required: false
+    default: ""
+  rehearse:
+    description: "When 'true', disable external MCP writes and return structured rehearsal responses"
+    required: false
+    default: "false"
+  mcp_allow:
+    description: "Optional comma-separated glob allowlist for MCP tools/list dieting (e.g. 'get_*,list_*')"
+    required: false
+    default: ""
+  mcp_lock:
+    description: "Optional path to fusebox.lock SHA-256 MCP tool schema lockfile"
+    required: false
+    default: ""
+  receipt_json:
+    description: "Path to write the machine-readable JSON Run Receipt"
+    required: false
+    default: "fusebox-receipt.json"
+  version:
+    description: "Fusebox release tag or 'source' to build from the action checkout"
+    required: false
+    default: "source"
+
+outputs:
+  receipt_json:
+    description: "Path to the generated JSON Run Receipt file"
+    value: ${{ inputs.receipt_json }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install or build fusebox-proxy
+      shell: bash
+      run: |
+        set -euo pipefail
+        BIN_DIR="${RUNNER_TEMP}/fusebox-bin"
+        mkdir -p "${BIN_DIR}"
+        if [ "${{ inputs.version }}" = "source" ]; then
+          (cd "${{ github.action_path }}" && go build -o "${BIN_DIR}/fusebox-proxy" ./cmd/fusebox-proxy)
+        else
+          curl -fsSL "https://github.com/jordanlumley/fusebox/releases/download/${{ inputs.version }}/fusebox-proxy_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" \
+            | tar -xz -C "${BIN_DIR}" fusebox-proxy
+        fi
+        echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+
+    - name: Run agent command under Fusebox
+      shell: bash
+      run: |
+        set -euo pipefail
+        ARGS=(run --budget "${{ inputs.budget }}" --github-summary --receipt-json "${{ inputs.receipt_json }}")
+        if [ -n "${{ inputs.policy }}" ]; then
+          ARGS+=(--policy "${{ inputs.policy }}")
+        fi
+        if [ "${{ inputs.rehearse }}" = "true" ]; then
+          ARGS+=(--rehearse)
+        fi
+        if [ -n "${{ inputs.mcp_allow }}" ]; then
+          ARGS+=(--mcp-allow "${{ inputs.mcp_allow }}")
+        fi
+        if [ -n "${{ inputs.mcp_lock }}" ]; then
+          ARGS+=(--mcp-lock "${{ inputs.mcp_lock }}")
+        fi
+        fusebox-proxy "${ARGS[@]}" -- bash -lc "${{ inputs.command }}"

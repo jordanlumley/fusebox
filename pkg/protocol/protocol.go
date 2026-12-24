@@ -5,6 +5,7 @@ import "errors"
 // Canonical X-Fusebox-* HTTP headers exchanged across callers, fusebox-proxy, and fusebox-cloud.
 const (
 	HeaderRunID           = "X-Fusebox-Run-Id"
+	HeaderParentRunID     = "X-Fusebox-Parent-Run-Id"
 	HeaderTenant          = "X-Fusebox-Tenant"
 	HeaderAgent           = "X-Fusebox-Agent"
 	HeaderEnv             = "X-Fusebox-Env"
@@ -34,6 +35,7 @@ const (
 	ErrCodeCircuitKilled      = "fusebox_circuit_killed"
 	ErrCodeCapabilityRequired = "fusebox_capability_required"
 	ErrCodeUpstreamError      = "fusebox_upstream_error"
+	ErrCodeMCPSchemaDrift     = "fusebox_mcp_schema_drift"
 )
 
 // Sentinel errors for errors.Is matching across Data Plane and Control Plane.
@@ -184,8 +186,11 @@ type TraceEvent struct {
 	ToolCalls        []RecordedToolCall `json:"tool_calls,omitempty"`
 	PromptPreview    string             `json:"prompt_preview,omitempty"`
 	ResponsePreview  string             `json:"response_preview,omitempty"`
-	PromptTokens     int                `json:"prompt_tokens,omitempty"`
-	CompletionTokens int                `json:"completion_tokens,omitempty"`
+	PromptTokens        int                `json:"prompt_tokens,omitempty"`
+	CacheCreationTokens int                `json:"cache_creation_tokens,omitempty"`
+	CacheReadTokens     int                `json:"cache_read_tokens,omitempty"`
+	CompletionTokens    int                `json:"completion_tokens,omitempty"`
+	ParentRunID         string             `json:"parent_run_id,omitempty"`
 	CostUSD          float64 `json:"cost_usd"`
 	LatencyMs        int64   `json:"latency_ms"`
 	Status           string  `json:"status"`
@@ -199,22 +204,28 @@ type TraceEvent struct {
 
 // RunSummary represents a run's live breaker state, spend metrics, and trace history.
 type RunSummary struct {
-	RunID             string       `json:"run_id"`
-	Tenant            string       `json:"tenant"`
-	Agent             string       `json:"agent"`
-	Env               string       `json:"env,omitempty"`
-	Model             string       `json:"model"`
-	Status            string       `json:"status"` // "closed" | "hold" | "tripped" | "completed"
-	Turns             int          `json:"turns"`
-	TotalTokens       int          `json:"total_tokens"`
-	SpentUSD          float64      `json:"spent_usd"`
-	VelocityUSDPerMin float64      `json:"velocity_usd_per_min"`
-	EstimatedSavedUSD float64      `json:"estimated_saved_usd"`
-	TrippedFuse       string       `json:"tripped_fuse,omitempty"`
-	TrippedReason     string       `json:"tripped_reason,omitempty"`
-	StartedAt         string       `json:"started_at"`
-	UpdatedAt         string       `json:"updated_at"`
-	Events            []TraceEvent `json:"events"`
+	RunID               string             `json:"run_id"`
+	ParentRunID         string             `json:"parent_run_id,omitempty"`
+	Tenant              string             `json:"tenant"`
+	Agent               string             `json:"agent"`
+	Env                 string             `json:"env,omitempty"`
+	Model               string             `json:"model"`
+	Status              string             `json:"status"` // "closed" | "hold" | "tripped" | "completed"
+	Turns               int                `json:"turns"`
+	TotalTokens         int                `json:"total_tokens"`
+	UncachedInputTokens int                `json:"uncached_input_tokens,omitempty"`
+	CacheCreationTokens int                `json:"cache_creation_tokens,omitempty"`
+	CacheReadTokens     int                `json:"cache_read_tokens,omitempty"`
+	OutputTokens        int                `json:"output_tokens,omitempty"`
+	SpentUSD            float64            `json:"spent_usd"`
+	SubagentSpendUSD    map[string]float64 `json:"subagent_spend_usd,omitempty"`
+	VelocityUSDPerMin   float64            `json:"velocity_usd_per_min"`
+	EstimatedSavedUSD   float64            `json:"estimated_saved_usd"`
+	TrippedFuse         string             `json:"tripped_fuse,omitempty"`
+	TrippedReason       string             `json:"tripped_reason,omitempty"`
+	StartedAt           string             `json:"started_at"`
+	UpdatedAt           string             `json:"updated_at"`
+	Events              []TraceEvent       `json:"events"`
 }
 
 // RunDetail extends RunSummary with SHA-256 chain validity for GET /api/v1/runs/{run_id}.

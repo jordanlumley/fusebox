@@ -43,13 +43,41 @@ docker run -p 4100:4100 -v $(pwd)/fusebox.yaml:/etc/fusebox/fusebox.yaml fusebox
 
 ## 60-Second Quickstart
 
-### 1. Start `fusebox-proxy`
+### Option A: Wrap any agent run in one command (`fusebox-proxy run`)
+Zero server setup, zero account required. Starts an ephemeral local proxy, injects `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `GEMINI_BASE_URL`, `FUSEBOX_MCP_URL`, and `FUSEBOX_RUN_ID`, enforces your cap across parallel sub-agents, and prints a **Run Receipt** on exit:
+
+```bash
+# Hard $2 cap + accurate cache-aware Run Receipt
+fusebox-proxy run --budget 2.00 -- claude -p "Fix failing checkout tests"
+
+# Rehearsal mode (read MCP tools run normally; external writes withheld & reported)
+# + MCP tools/list context dieting + SHA-256 lockfile rug-pull protection
+fusebox-proxy run \
+  --budget 2.00 \
+  --mcp-upstream https://mcp.example.com/mcp \
+  --rehearse --rehearse-allow "get_*,list_*" \
+  --mcp-allow "get_*,issue_refund" \
+  --mcp-lock ./fusebox.lock --mcp-lock-update \
+  --receipt-json ./receipt.json \
+  -- my-agent-command
+```
+
+**GitHub Actions (PR Run Receipt in `$GITHUB_STEP_SUMMARY`)**
+```yaml
+- uses: jordanlumley/fusebox@v0.5.0
+  with:
+    budget: "2.00"
+    rehearse: "true"
+    command: "python agent.py --task triage"
+```
+
+### Option B: Run as a persistent local / sidecar proxy
 ```bash
 fusebox-proxy --upstream https://api.openai.com --policy ./fusebox.yaml
 ```
 *(Or test all fuses locally right now with `$0` API spend: `git clone https://github.com/jordanlumley/fusebox && cd fusebox && make demo`)*
 
-### 2. Point your agent at `:4100` (2 lines, zero SDK lock-in)
+Point your SDK at `http://127.0.0.1:4100` (2 lines, zero SDK lock-in):
 
 **Python (OpenAI SDK)**
 ```python

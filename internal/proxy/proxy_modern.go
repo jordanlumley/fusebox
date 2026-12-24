@@ -20,7 +20,7 @@ import (
 // 3 Fusebox circuit breakers (Budget, Loop, Blast Radius + Edit & Approve + DLP).
 func (p *Proxy) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	runID, tenant, agent, env := extractHeaders(r)
+	runID, parentRunID, tenant, agent, env := extractHeadersWithParent(r)
 	w.Header().Set(protocol.HeaderRunID, runID)
 
 	rawBody, err := readBoundedBody(r.Body, maxProxyBodyBytes)
@@ -49,6 +49,7 @@ func (p *Proxy) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 
 	preDec, trip := p.engine.CheckPreRequest(fuses.PreRequestInput{
 		RunID:            runID,
+		ParentRunID:      parentRunID,
 		Tenant:           tenant,
 		Agent:            agent,
 		Env:              env,
@@ -74,6 +75,14 @@ func (p *Proxy) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(protocol.HeaderDowngradedModel, effectiveModel)
 	}
 
+	resID, resTrip := p.engine.ReserveBudget(runID, parentRunID, tenant, agent, env, effectiveModel, estimatePreCallReserveUSD(effectiveModel, len(forwardBody)))
+	if resTrip != nil {
+		p.emitRunToCloud(runID, nil)
+		writeTripError(w, resTrip)
+		return
+	}
+	defer p.engine.ReleaseReservation(runID, parentRunID, resID)
+
 	upstreamResp, err := p.forwardProviderUpstream(r.Context(), r, "openai", r.URL.Path, forwardBody)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{
@@ -87,7 +96,7 @@ func (p *Proxy) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 	defer upstreamResp.Body.Close()
 
 	if strings.Contains(strings.ToLower(upstreamResp.Header.Get("Content-Type")), "text/event-stream") {
-		p.streamProviderPassthrough(r.Context(), w, upstreamResp, "openai_responses", runID, tenant, agent, env, effectiveModel, len(forwardBody), llmwire.ExtractPromptPreview(rawBody, "openai", llmwire.DefaultPayloadPreviewLimit), start)
+		p.streamProviderPassthrough(r.Context(), w, upstreamResp, "openai_responses", runID, parentRunID, tenant, agent, env, effectiveModel, len(forwardBody), llmwire.ExtractPromptPreview(rawBody, "openai", llmwire.DefaultPayloadPreviewLimit), start)
 		return
 	}
 
@@ -140,11 +149,13 @@ func (p *Proxy) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 
 	ev := p.engine.RecordTurn(fuses.TurnRecordInput{
 		RunID:            runID,
+		ParentRunID:      parentRunID,
 		Tenant:           tenant,
 		Agent:            agent,
 		Env:              env,
 		Model:            modelUsed,
 		PromptTokens:     promptTok,
+		CacheReadTokens:  cacheReadTok,
 		CompletionTokens: compTok,
 		CostUSD:          costUSD,
 		LatencyMs:        latencyMs,
@@ -200,7 +211,7 @@ func (p *Proxy) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 // and :streamGenerateContent calls through all 3 Fusebox circuit breakers.
 func (p *Proxy) handleGeminiGenerate(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	runID, tenant, agent, env := extractHeaders(r)
+	runID, parentRunID, tenant, agent, env := extractHeadersWithParent(r)
 	w.Header().Set(protocol.HeaderRunID, runID)
 
 	rawBody, err := readBoundedBody(r.Body, maxProxyBodyBytes)
@@ -226,6 +237,7 @@ func (p *Proxy) handleGeminiGenerate(w http.ResponseWriter, r *http.Request) {
 
 	preDec, trip := p.engine.CheckPreRequest(fuses.PreRequestInput{
 		RunID:            runID,
+		ParentRunID:      parentRunID,
 		Tenant:           tenant,
 		Agent:            agent,
 		Env:              env,
@@ -249,6 +261,14 @@ func (p *Proxy) handleGeminiGenerate(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(protocol.HeaderDowngradedModel, effectiveModel)
 	}
 
+	resID, resTrip := p.engine.ReserveBudget(runID, parentRunID, tenant, agent, env, effectiveModel, estimatePreCallReserveUSD(effectiveModel, len(rawBody)))
+	if resTrip != nil {
+		p.emitRunToCloud(runID, nil)
+		writeTripError(w, resTrip)
+		return
+	}
+	defer p.engine.ReleaseReservation(runID, parentRunID, resID)
+
 	upstreamResp, err := p.forwardProviderUpstream(r.Context(), r, "gemini", forwardPath, rawBody)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{
@@ -262,7 +282,7 @@ func (p *Proxy) handleGeminiGenerate(w http.ResponseWriter, r *http.Request) {
 	defer upstreamResp.Body.Close()
 
 	if strings.Contains(strings.ToLower(upstreamResp.Header.Get("Content-Type")), "text/event-stream") {
-		p.streamProviderPassthrough(r.Context(), w, upstreamResp, "gemini", runID, tenant, agent, env, effectiveModel, len(rawBody), llmwire.ExtractPromptPreview(rawBody, "gemini", llmwire.DefaultPayloadPreviewLimit), start)
+		p.streamProviderPassthrough(r.Context(), w, upstreamResp, "gemini", runID, parentRunID, tenant, agent, env, effectiveModel, len(rawBody), llmwire.ExtractPromptPreview(rawBody, "gemini", llmwire.DefaultPayloadPreviewLimit), start)
 		return
 	}
 
@@ -306,11 +326,13 @@ func (p *Proxy) handleGeminiGenerate(w http.ResponseWriter, r *http.Request) {
 
 	ev := p.engine.RecordTurn(fuses.TurnRecordInput{
 		RunID:            runID,
+		ParentRunID:      parentRunID,
 		Tenant:           tenant,
 		Agent:            agent,
 		Env:              env,
 		Model:            effectiveModel,
 		PromptTokens:     promptTok,
+		CacheReadTokens:  cacheReadTok,
 		CompletionTokens: compTok,
 		CostUSD:          costUSD,
 		LatencyMs:        latencyMs,

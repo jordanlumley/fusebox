@@ -22,8 +22,13 @@ import (
 var version = "dev"
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "demo" {
-		os.Exit(runDemoCommand(os.Args[2:]))
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "demo":
+			os.Exit(runDemoCommand(os.Args[2:]))
+		case "run":
+			os.Exit(runWrapCommand(os.Args[2:]))
+		}
 	}
 
 	host := flag.String("host", envOrDefault("HOST", "127.0.0.1"), "HTTP bind host (default 127.0.0.1; use 0.0.0.0 to expose on all interfaces)")
@@ -32,6 +37,12 @@ func main() {
 	openaiUpstream := flag.String("openai-upstream", envOrDefault("OPENAI_UPSTREAM_URL", ""), "Optional OpenAI upstream base URL for /v1/chat/completions and /v1/responses")
 	anthropicUpstream := flag.String("anthropic-upstream", envOrDefault("ANTHROPIC_UPSTREAM_URL", ""), "Optional Anthropic upstream base URL for /v1/messages")
 	geminiUpstream := flag.String("gemini-upstream", envOrDefault("GEMINI_UPSTREAM_URL", ""), "Optional Google Gemini upstream base URL for /v1beta/models/...")
+	mcpUpstream := flag.String("mcp-upstream", envOrDefault("MCP_UPSTREAM_URL", ""), "Optional dedicated upstream URL for /mcp JSON-RPC traffic")
+	rehearse := flag.Bool("rehearse", false, "Withhold external MCP writes and return structured rehearsal responses")
+	rehearseAllow := flag.String("rehearse-allow", "", "Comma-separated read-only MCP tool glob patterns still dispatched in --rehearse mode")
+	mcpAllow := flag.String("mcp-allow", "", "Comma-separated MCP tools/list allowlist glob patterns to reduce context tokens")
+	mcpLock := flag.String("mcp-lock", "", "Optional fusebox.lock SHA-256 MCP tool schema lockfile path")
+	mcpLockUpdate := flag.Bool("mcp-lock-update", false, "Write or update --mcp-lock from live tools/list definitions")
 	cloudURL := flag.String("cloud", envOrDefault("CLOUD_URL", ""), "Optional control plane URL for live policy sync and remote approvals")
 	apiKey := flag.String("api-key", envOrDefault("FUSEBOX_API_KEY", ""), "Optional Bearer API key (proxy:ingest) for control plane sync")
 	policyFile := flag.String("policy", envOrDefault("POLICY_FILE", "fusebox.yaml"), "Path to fusebox.yaml policy file")
@@ -76,12 +87,18 @@ func main() {
 		OpenAIUpstreamURL:    *openaiUpstream,
 		AnthropicUpstreamURL: *anthropicUpstream,
 		GeminiUpstreamURL:    *geminiUpstream,
+		MCPUpstreamURL:       *mcpUpstream,
+		RehearsalMode:        *rehearse,
+		RehearsalAllowTools:  splitCSVPatterns(*rehearseAllow),
+		MCPAllowTools:        splitCSVPatterns(*mcpAllow),
+		MCPLockFile:          *mcpLock,
+		MCPLockUpdate:        *mcpLockUpdate,
 		CloudURL:             *cloudURL,
-		APIKey:      *apiKey,
-		Policy:      pol,
-		AuditFile:   *auditFile,
-		Logger:      logger,
-		Metrics:     metrics,
+		APIKey:               *apiKey,
+		Policy:               pol,
+		AuditFile:            *auditFile,
+		Logger:               logger,
+		Metrics:              metrics,
 	})
 	if err != nil {
 		logger.Error("proxy init failed", "error", err.Error())
