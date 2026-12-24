@@ -108,9 +108,11 @@ type runState struct {
 }
 
 type tenantState struct {
-	spentUSD   float64
-	models     map[string]float64
-	agentSpend map[string]float64
+	spentUSD         float64
+	monthlySpentUSD  float64
+	monthlyResetYM   string
+	models           map[string]float64
+	agentSpend       map[string]float64
 }
 
 // Engine implements the thread-safe in-memory 3-Fuse Circuit-Breaker Engine.
@@ -129,13 +131,16 @@ type Engine struct {
 const toolRingCapacity = 32
 
 var (
-	reOpenAIKey  = regexp.MustCompile(`\bsk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,})\b`)
-	reStripeKey  = regexp.MustCompile(`\b(?:sk|rk)[_-](?:live|test)[_-][A-Za-z0-9]{12,}\b`)
-	reAWSKey     = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
-	reGitHubKey  = regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{12,}\b`)
-	rePEMKey     = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
-	reSSN        = regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`)
-	reTokenSplit = regexp.MustCompile(`[a-z0-9_]+`)
+	reAnthropicKey = regexp.MustCompile(`\bsk-ant-(?:api\d{2}|admin\d{2})-[A-Za-z0-9_-]{20,}\b`)
+	reOpenAIKey    = regexp.MustCompile(`\bsk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,})\b`)
+	reStripeKey    = regexp.MustCompile(`\b(?:sk|rk)[_-](?:live|test)[_-][A-Za-z0-9]{12,}\b`)
+	reAWSKey       = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
+	reGitHubKey    = regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{12,}\b`)
+	rePEMKey       = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
+	reSSN          = regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`)
+	reCreditCard   = regexp.MustCompile(`\b(?:\d[ -]*?){13,19}\b`)
+	reTokenSplit   = regexp.MustCompile(`[a-z0-9_]+`)
+	customDLPCache sync.Map // map[string]*regexp.Regexp
 )
 
 // DefaultTenantPlans provides plan MRR benchmarks for FinOps margin views.
@@ -249,13 +254,72 @@ func looksLikeOpenAIKey(token string) bool {
 	return hasLetter && hasUpperOrDigit
 }
 
+func passesLuhn(candidate string) bool {
+	var digits []int
+	for i := 0; i < len(candidate); i++ {
+		c := candidate[i]
+		if c >= '0' && c <= '9' {
+			digits = append(digits, int(c-'0'))
+		}
+	}
+	if len(digits) < 13 || len(digits) > 19 {
+		return false
+	}
+	// Avoid false positives on all-zero or monotonic sequences.
+	allSame := true
+	for i := 1; i < len(digits); i++ {
+		if digits[i] != digits[0] {
+			allSame = false
+			break
+		}
+	}
+	if allSame {
+		return false
+	}
+	sum := 0
+	double := false
+	for i := len(digits) - 1; i >= 0; i-- {
+		d := digits[i]
+		if double {
+			d *= 2
+			if d > 9 {
+				d -= 9
+			}
+		}
+		sum += d
+		double = !double
+	}
+	return sum%10 == 0
+}
+
+func compileCustomDLP(pattern string) (*regexp.Regexp, error) {
+	if cached, ok := customDLPCache.Load(pattern); ok {
+		return cached.(*regexp.Regexp), nil
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	customDLPCache.Store(pattern, re)
+	return re, nil
+}
+
 // ScanSecrets inspects outbound text for credential and private key leaks.
 func ScanSecrets(text string) (bool, string) {
+	return ScanSecretsWithPatterns(text, nil)
+}
+
+// ScanSecretsWithPatterns inspects outbound text for built-in credentials, Luhn-valid
+// credit cards, and any custom block-action DLP regex patterns.
+func ScanSecretsWithPatterns(text string, custom []policy.DLPPattern) (bool, string) {
 	if text == "" {
 		return false, ""
 	}
 	if rePEMKey.MatchString(text) {
 		return true, "pem_private_key"
+	}
+	if reAnthropicKey.MatchString(text) {
+		return true, "anthropic_api_key"
 	}
 	if reAWSKey.MatchString(text) {
 		return true, "aws_access_key"
@@ -271,6 +335,31 @@ func ScanSecrets(text string) (bool, string) {
 			return true, "openai_api_key"
 		}
 	}
+	for _, m := range reCreditCard.FindAllString(text, -1) {
+		if passesLuhn(m) {
+			return true, "credit_card"
+		}
+	}
+	for _, pat := range custom {
+		if strings.TrimSpace(pat.Pattern) == "" {
+			continue
+		}
+		action := strings.ToLower(strings.TrimSpace(pat.Action))
+		if action != "" && action != "block" {
+			continue
+		}
+		re, err := compileCustomDLP(pat.Pattern)
+		if err != nil {
+			continue
+		}
+		if re.MatchString(text) {
+			name := strings.TrimSpace(pat.Name)
+			if name == "" {
+				name = "custom_dlp"
+			}
+			return true, name
+		}
+	}
 	return false, ""
 }
 
@@ -280,6 +369,7 @@ func RedactSensitive(text string) string {
 		return text
 	}
 	out := rePEMKey.ReplaceAllString(text, "[REDACTED:PEM_KEY]")
+	out = reAnthropicKey.ReplaceAllString(out, "[REDACTED:ANTHROPIC_KEY]")
 	out = reAWSKey.ReplaceAllString(out, "[REDACTED:AWS_KEY]")
 	out = reStripeKey.ReplaceAllString(out, "[REDACTED:STRIPE_KEY]")
 	out = reGitHubKey.ReplaceAllString(out, "[REDACTED:GITHUB_TOKEN]")
@@ -291,6 +381,37 @@ func RedactSensitive(text string) string {
 	})
 	out = reSSN.ReplaceAllString(out, "[REDACTED:SSN]")
 	return out
+}
+
+func inferModelProvider(model string) string {
+	m := strings.ToLower(strings.TrimSpace(model))
+	switch {
+	case strings.HasPrefix(m, "claude"):
+		return "anthropic"
+	case strings.HasPrefix(m, "gemini"):
+		return "google"
+	default:
+		return "openai"
+	}
+}
+
+func resolveProviderFallback(currentModel string, cfg policy.TenantDowngradeConfig) string {
+	provider := inferModelProvider(currentModel)
+	if len(cfg.ProviderFallbacks) > 0 {
+		if fb := strings.TrimSpace(cfg.ProviderFallbacks[provider]); fb != "" {
+			if inferModelProvider(fb) == provider {
+				return fb
+			}
+		}
+		return ""
+	}
+	// Legacy single FallbackModel: only apply if same provider to avoid sending
+	// e.g. gpt-4o-mini to api.anthropic.com.
+	fb := strings.TrimSpace(cfg.FallbackModel)
+	if fb != "" && inferModelProvider(fb) == provider {
+		return fb
+	}
+	return ""
 }
 
 func (e *Engine) getOrCreateRunLocked(runID, tenant, agent, model string) *runState {
@@ -449,8 +570,10 @@ func (e *Engine) CheckPreRequest(in PreRequestInput) (PreRequestDecision, *TripE
 		}
 	}
 
-	if e.policy.DLP.BlockSecretsEgress {
-		if matched, secretType := ScanSecrets(in.RawBody); matched {
+	effPolicy := policy.ResolveForContext(e.policy, rs.summary.Agent, rs.summary.Tenant, rs.summary.Env)
+
+	if effPolicy.DLP.BlockSecretsEgress {
+		if matched, secretType := ScanSecretsWithPatterns(in.RawBody, effPolicy.DLP.CustomPatterns); matched {
 			msg := fmt.Sprintf("Blocked outbound secret egress (%s) matching policy rule dlp-secret-egress", secretType)
 			trip := &TripError{
 				HTTPStatus: 403,
@@ -475,7 +598,7 @@ func (e *Engine) CheckPreRequest(in PreRequestInput) (PreRequestDecision, *TripE
 		}
 	}
 
-	lim := e.policy.Limits
+	lim := effPolicy.Limits
 	velocity := e.computeVelocityLocked(rs, now)
 
 	if lim.MaxTurnsPerRun > 0 && rs.summary.Turns >= lim.MaxTurnsPerRun {
@@ -577,10 +700,18 @@ func (e *Engine) CheckPreRequest(in PreRequestInput) (PreRequestDecision, *TripE
 		return dec, trip
 	}
 
-	if e.policy.TenantDowngrade.Enabled && e.policy.TenantDowngrade.FallbackModel != "" && in.Model != "" {
+	if effPolicy.TenantDowngrade.Enabled && in.Model != "" {
+		fallbackModel := resolveProviderFallback(in.Model, effPolicy.TenantDowngrade)
 		ts := e.tenants[rs.summary.Tenant]
-		if ts != nil && ts.spentUSD >= e.policy.TenantDowngrade.MonthlySpendThresholdUSD && in.Model != e.policy.TenantDowngrade.FallbackModel {
-			dec.EffectiveModel = e.policy.TenantDowngrade.FallbackModel
+		curMonth := now.UTC().Format("2006-01")
+		if ts != nil && ts.monthlyResetYM != curMonth {
+			ts.monthlySpentUSD = 0
+			ts.monthlyResetYM = curMonth
+		}
+		if fallbackModel != "" && ts != nil && effPolicy.TenantDowngrade.MonthlySpendThresholdUSD > 0 &&
+			ts.monthlySpentUSD >= effPolicy.TenantDowngrade.MonthlySpendThresholdUSD &&
+			in.Model != fallbackModel {
+			dec.EffectiveModel = fallbackModel
 			dec.Downgraded = true
 			dec.DowngradeFrom = in.Model
 			rs.summary.Model = dec.EffectiveModel
@@ -589,7 +720,7 @@ func (e *Engine) CheckPreRequest(in PreRequestInput) (PreRequestDecision, *TripE
 				Kind:    "llm_request",
 				Model:   dec.EffectiveModel,
 				Status:  "downgraded",
-				Message: fmt.Sprintf("Tenant %s exceeded $%.2f threshold; auto-downgraded %s -> %s", rs.summary.Tenant, e.policy.TenantDowngrade.MonthlySpendThresholdUSD, in.Model, dec.EffectiveModel),
+				Message: fmt.Sprintf("Tenant %s exceeded $%.2f monthly threshold; auto-downgraded %s -> %s", rs.summary.Tenant, effPolicy.TenantDowngrade.MonthlySpendThresholdUSD, in.Model, dec.EffectiveModel),
 			}, "tenant_downgrade", "rewrite_model")
 		}
 	}
@@ -627,7 +758,8 @@ func (e *Engine) CheckToolCall(runID, tenant, agent, callID, toolName, argsJSON 
 		return ToolDecision{Action: "deny"}, trip
 	}
 
-	action, rule := policy.EvaluateToolCall(e.policy, toolName, argsJSON)
+	effPolicy := policy.ResolveForContext(e.policy, rs.summary.Agent, rs.summary.Tenant, rs.summary.Env)
+	action, rule := policy.EvaluateToolCall(effPolicy, toolName, argsJSON)
 	switch action {
 	case "deny":
 		ruleName := ""
@@ -708,7 +840,8 @@ func (e *Engine) recordAndCheckLoopLocked(rs *runState, toolName, argsJSON strin
 		rs.toolRing = rs.toolRing[len(rs.toolRing)-toolRingCapacity:]
 	}
 
-	cfg := e.policy.LoopDetection
+	effPolicy := policy.ResolveForContext(e.policy, rs.summary.Agent, rs.summary.Tenant, rs.summary.Env)
+	cfg := effPolicy.LoopDetection
 	maxRepeats := cfg.MaxIdenticalToolCalls
 	if maxRepeats <= 0 {
 		maxRepeats = 3
@@ -875,7 +1008,13 @@ func (e *Engine) RecordTurn(in TurnRecordInput) TraceEvent {
 
 	ts := e.tenants[rs.summary.Tenant]
 	if ts != nil {
+		curMonth := now.UTC().Format("2006-01")
+		if ts.monthlyResetYM != curMonth {
+			ts.monthlySpentUSD = 0
+			ts.monthlyResetYM = curMonth
+		}
 		ts.spentUSD = roundUSD(ts.spentUSD + in.CostUSD)
+		ts.monthlySpentUSD = roundUSD(ts.monthlySpentUSD + in.CostUSD)
 		if in.Model != "" {
 			ts.models[in.Model] = roundUSD(ts.models[in.Model] + in.CostUSD)
 		}

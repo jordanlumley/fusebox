@@ -97,6 +97,20 @@ type Policy struct {
 	TenantDowngrade TenantDowngradeConfig `json:"tenant_downgrade"`
 	DLP             DLPConfig             `json:"dlp"`
 	Tools           []ToolRule            `json:"tools"`
+	Scopes          []PolicyScope         `json:"scopes,omitempty"`
+}
+
+// PolicyScope overrides global limits, loop guard, DLP patterns, or tool rules
+// for runs matching a specific agent, tenant, and/or environment pattern.
+type PolicyScope struct {
+	Name          string               `json:"name"`
+	Agent         string               `json:"agent,omitempty"`
+	Tenant        string               `json:"tenant,omitempty"`
+	Env           string               `json:"env,omitempty"`
+	Limits        *LimitsConfig        `json:"limits,omitempty"`
+	LoopDetection *LoopDetectionConfig `json:"loop_detection,omitempty"`
+	DLP           *DLPConfig           `json:"dlp,omitempty"`
+	Tools         []ToolRule           `json:"tools,omitempty"`
 }
 
 // LimitsConfig defines hard financial, velocity, turn, and token ceilings per run.
@@ -116,15 +130,24 @@ type LoopDetectionConfig struct {
 
 // TenantDowngradeConfig automatically downgrades expensive models once a tenant exceeds its threshold.
 type TenantDowngradeConfig struct {
-	Enabled                  bool    `json:"enabled"`
-	MonthlySpendThresholdUSD float64 `json:"monthly_spend_threshold_usd"`
-	FallbackModel            string  `json:"fallback_model"`
+	Enabled                  bool              `json:"enabled"`
+	MonthlySpendThresholdUSD float64           `json:"monthly_spend_threshold_usd"`
+	FallbackModel            string            `json:"fallback_model"`
+	ProviderFallbacks        map[string]string `json:"provider_fallbacks,omitempty"`
+}
+
+// DLPPattern defines a custom regex-based outbound DLP pattern.
+type DLPPattern struct {
+	Name    string `json:"name"`
+	Pattern string `json:"pattern"`
+	Action  string `json:"action,omitempty"` // "block" (default) | "redact"
 }
 
 // DLPConfig configures outbound secret egress blocking and PII log redaction.
 type DLPConfig struct {
-	BlockSecretsEgress bool `json:"block_secrets_egress"`
-	RedactPIIInLogs    bool `json:"redact_pii_in_logs"`
+	BlockSecretsEgress bool         `json:"block_secrets_egress"`
+	RedactPIIInLogs    bool         `json:"redact_pii_in_logs"`
+	CustomPatterns     []DLPPattern `json:"custom_patterns,omitempty"`
 }
 
 // ToolRule defines a blast-radius policy rule evaluated against intercepted tool calls.
@@ -133,6 +156,9 @@ type ToolRule struct {
 	Match         string `json:"match"`
 	WhenArgsMatch string `json:"when_args_match,omitempty"`
 	WhenArgGt     string `json:"when_arg_gt,omitempty"`
+	WhenArgLt     string `json:"when_arg_lt,omitempty"`
+	WhenArgEq     string `json:"when_arg_eq,omitempty"`
+	WhenArgNeq    string `json:"when_arg_neq,omitempty"`
 	Action        string `json:"action"` // "deny" | "require_approval" | "allow"
 	Reason        string `json:"reason"`
 }
