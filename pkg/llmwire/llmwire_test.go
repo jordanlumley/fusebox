@@ -106,8 +106,8 @@ func TestRelayAnthropicSSE_UsageAndEdit(t *testing.T) {
 	sum := RelayAnthropicSSE(rec, http.StatusOK, strings.NewReader(sse), "claude-sonnet-4", func(tc StreamToolCall) StreamToolCallDecision {
 		return StreamToolCallDecision{Allow: true, EditedArgs: `{"amount_usd":100}`}
 	})
-	if sum.PromptTokens != 700 || sum.CompletionTokens != 45 {
-		t.Fatalf("expected 700 prompt / 45 completion tokens, got %+v", sum)
+	if sum.PromptTokens != 500 || sum.CacheReadTokens != 200 || sum.CompletionTokens != 45 {
+		t.Fatalf("expected 500 uncached prompt / 200 cache read / 45 completion tokens, got %+v", sum)
 	}
 	if !strings.Contains(rec.Body.String(), `\"amount_usd\":100`) {
 		t.Fatalf("expected rewritten Anthropic input_json_delta, got: %s", rec.Body.String())

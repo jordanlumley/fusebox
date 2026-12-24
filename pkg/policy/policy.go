@@ -735,6 +735,27 @@ func CanonicalizeJSON(raw string) string {
 	return string(b)
 }
 
+// ValidateJSONObject strictly validates that raw is a valid JSON object (e.g. tool arguments)
+// and returns its canonicalized JSON representation. Malformed or non-object payloads fail closed.
+func ValidateJSONObject(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("edited_args must be a non-empty JSON object")
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+		return "", fmt.Errorf("edited_args must be valid JSON object: %w", err)
+	}
+	if obj == nil {
+		return "", fmt.Errorf("edited_args must be a JSON object, not null")
+	}
+	b, err := json.Marshal(obj)
+	if err != nil {
+		return "", fmt.Errorf("failed to canonicalize edited_args: %w", err)
+	}
+	return string(b), nil
+}
+
 // ExtractNumericField searches a JSON string for a numeric field by key or dotted path.
 func ExtractNumericField(argsJSON, field string) (float64, bool) {
 	var parsed any

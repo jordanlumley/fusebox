@@ -455,11 +455,39 @@ func (p *Proxy) postEventToCloud(payload CloudEventPayload) {
 	resp.Body.Close()
 }
 
+const maxProxyBodyBytes = 16 * 1024 * 1024
+
+var errBodyTooLarge = errors.New("request body exceeded 16 MiB limit")
+
+func readBoundedBody(body io.Reader, limit int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, errBodyTooLarge
+	}
+	return b, nil
+}
+
+func isAllowedLocalOrigin(origin string) bool {
+	if origin == "" {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(origin))
+	return strings.HasPrefix(low, "http://localhost") ||
+		strings.HasPrefix(low, "http://127.0.0.1") ||
+		strings.HasPrefix(low, "https://app.usefusebox.dev")
+}
+
 // ServeHTTP implements http.Handler.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key, x-goog-api-key, anthropic-version, anthropic-beta, X-Fusebox-Run-Id, X-Fusebox-Tenant, X-Fusebox-Agent, X-Fusebox-Env")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+	if origin := r.Header.Get("Origin"); isAllowedLocalOrigin(origin) {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Vary", "Origin")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key, x-goog-api-key, anthropic-version, anthropic-beta, Mcp-Session-Id, Mcp-Protocol-Version, X-Claude-Code-Session-Id, X-Fusebox-Run-Id, X-Fusebox-Tenant, X-Fusebox-Agent, X-Fusebox-Env")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+	}
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -503,7 +531,13 @@ func (p *Proxy) handleHealthz(w http.ResponseWriter, r *http.Request) {
 func extractHeaders(r *http.Request) (runID, tenant, agent, env string) {
 	runID = strings.TrimSpace(r.Header.Get(protocol.HeaderRunID))
 	if runID == "" {
-		runID = "run-" + randomHex(6)
+		if sid := strings.TrimSpace(r.Header.Get("X-Claude-Code-Session-Id")); sid != "" {
+			runID = "cc-" + sid
+		} else if mcpSid := strings.TrimSpace(r.Header.Get("Mcp-Session-Id")); mcpSid != "" {
+			runID = "mcp-" + mcpSid
+		} else {
+			runID = "run-" + randomHex(6)
+		}
 	}
 	tenant = strings.TrimSpace(r.Header.Get(protocol.HeaderTenant))
 	if tenant == "" {
@@ -531,8 +565,12 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	runID, tenant, agent, env := extractHeaders(r)
 	w.Header().Set("X-Fusebox-Run-Id", runID)
 
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
+	rawBody, err := readBoundedBody(r.Body, maxProxyBodyBytes)
 	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": map[string]any{"code": "payload_too_large", "message": "request body exceeds 16 MiB limit"}})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "failed to read request body"}})
 		return
 	}
@@ -615,12 +653,22 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		modelUsed = effectiveModel
 	}
 
-	var promptTok, compTok int
+	var promptTok, cacheCreateTok, cacheReadTok, compTok int
 	var costUSD float64
 	if respParsed.Usage != nil && (respParsed.Usage.PromptTokens > 0 || respParsed.Usage.CompletionTokens > 0) {
-		promptTok = respParsed.Usage.PromptTokens
+		if respParsed.Usage.PromptTokensDetails != nil && respParsed.Usage.PromptTokensDetails.CachedTokens > 0 {
+			cacheReadTok = respParsed.Usage.PromptTokensDetails.CachedTokens
+		}
+		promptTok = respParsed.Usage.PromptTokens - cacheReadTok
+		if promptTok < 0 {
+			promptTok = 0
+		}
 		compTok = respParsed.Usage.CompletionTokens
-		costUSD = pricing.EstimateCostUSD(modelUsed, promptTok, compTok)
+		costUSD = pricing.EstimateDetailedCostUSD(modelUsed, pricing.TokenUsage{
+			UncachedInputTokens: promptTok,
+			CacheReadTokens:     cacheReadTok,
+			OutputTokens:        compTok,
+		})
 	} else if upstreamResp.StatusCode >= 200 && upstreamResp.StatusCode < 300 {
 		promptTok, compTok, costUSD = pricing.EstimateFallback(modelUsed, len(forwardBody), len(respBytes))
 	}
@@ -659,9 +707,11 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		Agent:            agent,
 		Env:              env,
 		Model:            modelUsed,
-		PromptTokens:     promptTok,
-		CompletionTokens: compTok,
-		CostUSD:          costUSD,
+		PromptTokens:        promptTok,
+		CacheCreationTokens: cacheCreateTok,
+		CacheReadTokens:     cacheReadTok,
+		CompletionTokens:    compTok,
+		CostUSD:             costUSD,
 		LatencyMs:        latencyMs,
 		ToolName:         firstToolName,
 		ToolArgs:         firstToolArgs,
@@ -695,10 +745,13 @@ func (p *Proxy) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				if out.editedArgs != "" {
-					if rewritten, ok := rewriteOpenAIToolCallArgs(editedBody, ci, ti, out.editedArgs); ok {
-						editedBody = rewritten
-						bodyModified = true
+					rewritten, ok := rewriteOpenAIToolCallArgs(editedBody, ci, ti, out.editedArgs)
+					if !ok {
+						writeTripError(w, editApplyFailedError(runID, tc.Function.Name))
+						return
 					}
+					editedBody = rewritten
+					bodyModified = true
 				}
 			}
 		}
@@ -753,10 +806,17 @@ func (p *Proxy) streamProviderPassthrough(ctx context.Context, w http.ResponseWr
 	}
 
 	promptTok := sum.PromptTokens
+	cacheCreateTok := sum.CacheCreationTokens
+	cacheReadTok := sum.CacheReadTokens
 	compTok := sum.CompletionTokens
 	var costUSD float64
-	if promptTok > 0 || compTok > 0 {
-		costUSD = pricing.EstimateCostUSD(model, promptTok, compTok)
+	if promptTok > 0 || cacheCreateTok > 0 || cacheReadTok > 0 || compTok > 0 {
+		costUSD = pricing.EstimateDetailedCostUSD(model, pricing.TokenUsage{
+			UncachedInputTokens: promptTok,
+			CacheCreationTokens: cacheCreateTok,
+			CacheReadTokens:     cacheReadTok,
+			OutputTokens:        compTok,
+		})
 	} else if upstreamResp.StatusCode >= 200 && upstreamResp.StatusCode < 300 {
 		outBytes := sum.OutputChars
 		if outBytes == 0 {
@@ -794,9 +854,11 @@ func (p *Proxy) streamProviderPassthrough(ctx context.Context, w http.ResponseWr
 		Agent:            agent,
 		Env:              env,
 		Model:            model,
-		PromptTokens:     promptTok,
-		CompletionTokens: compTok,
-		CostUSD:          costUSD,
+		PromptTokens:        promptTok,
+		CacheCreationTokens: cacheCreateTok,
+		CacheReadTokens:     cacheReadTok,
+		CompletionTokens:    compTok,
+		CostUSD:             costUSD,
 		LatencyMs:        time.Since(start).Milliseconds(),
 		ToolName:         firstToolName,
 		ToolArgs:         firstToolArgs,
@@ -826,8 +888,12 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 	runID, tenant, agent, env := extractHeaders(r)
 	w.Header().Set("X-Fusebox-Run-Id", runID)
 
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
+	rawBody, err := readBoundedBody(r.Body, maxProxyBodyBytes)
 	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": map[string]any{"code": "payload_too_large", "message": "request body exceeds 16 MiB limit"}})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "failed to read request body"}})
 		return
 	}
@@ -908,17 +974,23 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 	if modelUsed == "" {
 		modelUsed = effectiveModel
 	}
-	var promptTok, compTok int
+	var promptTok, cacheCreateTok, cacheReadTok, compTok int
 	var costUSD float64
 	if respParsed.Usage != nil {
-		totalIn := respParsed.Usage.InputTokens + respParsed.Usage.CacheCreationInputTokens + respParsed.Usage.CacheReadInputTokens
-		if totalIn > 0 || respParsed.Usage.OutputTokens > 0 {
-			promptTok = totalIn
-			compTok = respParsed.Usage.OutputTokens
-			costUSD = pricing.EstimateCostUSD(modelUsed, promptTok, compTok)
+		promptTok = respParsed.Usage.InputTokens
+		cacheCreateTok = respParsed.Usage.CacheCreationInputTokens
+		cacheReadTok = respParsed.Usage.CacheReadInputTokens
+		compTok = respParsed.Usage.OutputTokens
+		if promptTok > 0 || cacheCreateTok > 0 || cacheReadTok > 0 || compTok > 0 {
+			costUSD = pricing.EstimateDetailedCostUSD(modelUsed, pricing.TokenUsage{
+				UncachedInputTokens: promptTok,
+				CacheCreationTokens: cacheCreateTok,
+				CacheReadTokens:     cacheReadTok,
+				OutputTokens:        compTok,
+			})
 		}
 	}
-	if promptTok == 0 && compTok == 0 && upstreamResp.StatusCode >= 200 && upstreamResp.StatusCode < 300 {
+	if promptTok == 0 && cacheCreateTok == 0 && cacheReadTok == 0 && compTok == 0 && upstreamResp.StatusCode >= 200 && upstreamResp.StatusCode < 300 {
 		promptTok, compTok, costUSD = pricing.EstimateFallback(modelUsed, len(forwardBody), len(respBytes))
 	}
 
@@ -952,9 +1024,11 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 		Agent:            agent,
 		Env:              env,
 		Model:            modelUsed,
-		PromptTokens:     promptTok,
-		CompletionTokens: compTok,
-		CostUSD:          costUSD,
+		PromptTokens:        promptTok,
+		CacheCreationTokens: cacheCreateTok,
+		CacheReadTokens:     cacheReadTok,
+		CompletionTokens:    compTok,
+		CostUSD:             costUSD,
 		LatencyMs:        time.Since(start).Milliseconds(),
 		ToolName:         firstToolName,
 		ToolArgs:         firstToolArgs,
@@ -987,10 +1061,13 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 				return
 			}
 			if out.editedArgs != "" {
-				if rewritten, ok := rewriteAnthropicToolUseInput(editedBody, bi, out.editedArgs); ok {
-					editedBody = rewritten
-					bodyModified = true
+				rewritten, ok := rewriteAnthropicToolUseInput(editedBody, bi, out.editedArgs)
+				if !ok {
+					writeTripError(w, editApplyFailedError(runID, blk.Name))
+					return
 				}
+				editedBody = rewritten
+				bodyModified = true
 			}
 		}
 	}
@@ -1016,8 +1093,12 @@ func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 	runID, tenant, agent, env := extractHeaders(r)
 	w.Header().Set("X-Fusebox-Run-Id", runID)
 
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
+	rawBody, err := readBoundedBody(r.Body, maxProxyBodyBytes)
 	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": map[string]any{"code": "payload_too_large", "message": "MCP request body exceeds 16 MiB limit"}})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "failed to read MCP request"}})
 		return
 	}
@@ -1060,11 +1141,14 @@ func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if out.editedArgs != "" {
-				if rewritten, ok := rewriteMCPArguments(forwardBody, out.editedArgs); ok {
-					forwardBody = rewritten
-					argsStr = out.editedArgs
-					w.Header().Set("X-Fusebox-Args-Edited", "true")
+				rewritten, ok := rewriteMCPArguments(forwardBody, out.editedArgs)
+				if !ok {
+					writeTripError(w, editApplyFailedError(runID, toolName))
+					return
 				}
+				forwardBody = rewritten
+				argsStr = out.editedArgs
+				w.Header().Set("X-Fusebox-Args-Edited", "true")
 			}
 		}
 	}
@@ -1087,6 +1171,13 @@ func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	mcpStatus := "ok"
+	if upstreamResp.StatusCode >= 400 {
+		mcpStatus = fmt.Sprintf("http_%d", upstreamResp.StatusCode)
+	} else if llmwire.IsMCPErrorResponse(respBytes) {
+		mcpStatus = "mcp_error"
+	}
+
 	ev := p.engine.RecordTurn(fuses.TurnRecordInput{
 		RunID:      runID,
 		Tenant:     tenant,
@@ -1098,7 +1189,7 @@ func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 		ToolArgs:   argsStr,
 		ToolOutput: truncateStr(string(respBytes), 400),
 		Kind:       "tool_call",
-		Status:     "ok",
+		Status:     mcpStatus,
 	})
 	p.emitRunToCloud(runID, &ev)
 
@@ -1216,7 +1307,22 @@ func (p *Proxy) resolveToolApproval(ctx context.Context, runID, tenant, agent, m
 		return approvalOutcome{allowed: true}
 
 	case "approve_edited":
-		newArgs := policy.CanonicalizeJSON(approvalDec.EditedArgs)
+		newArgs, err := policy.ValidateJSONObject(approvalDec.EditedArgs)
+		if err != nil {
+			p.engine.RecordEvent(runID, tenant, agent, fuses.TraceEvent{
+				Kind:     "approval_resolved",
+				Model:    model,
+				ToolName: toolName,
+				ToolArgs: canonicalArgs,
+				Rule:     ruleName,
+				Status:   "edit_invalid",
+				Message:  fmt.Sprintf("Rejected malformed edited_args (failed closed): %v", err),
+			})
+			return approvalOutcome{
+				allowed: false,
+				trip:    editApplyFailedError(runID, toolName),
+			}
+		}
 		if origAmt, ok1 := policy.ExtractNumericField(argsJSON, "amount_usd"); ok1 {
 			if newAmt, ok2 := policy.ExtractNumericField(newArgs, "amount_usd"); ok2 && origAmt > newAmt {
 				p.engine.AddEstimatedSavings(runID, origAmt-newAmt)
@@ -1451,6 +1557,28 @@ func (p *Proxy) forwardUpstream(ctx context.Context, orig *http.Request, path st
 	return p.forwardProviderUpstream(ctx, orig, provider, path, body)
 }
 
+func editApplyFailedError(runID, toolName string) *fuses.TripError {
+	return &fuses.TripError{
+		HTTPStatus: http.StatusUnprocessableEntity,
+		Code:       "fusebox_edit_apply_failed",
+		Fuse:       "blast_radius",
+		RunID:      runID,
+		Tool:       toolName,
+		Message:    fmt.Sprintf("Approved edited arguments for %s could not be applied; request failed closed and original payload was not forwarded", toolName),
+	}
+}
+
+var proxyHopByHopHeaders = map[string]struct{}{
+	"connection":          {},
+	"keep-alive":          {},
+	"proxy-authenticate":  {},
+	"proxy-authorization": {},
+	"te":                  {},
+	"trailers":            {},
+	"transfer-encoding":   {},
+	"upgrade":             {},
+}
+
 func (p *Proxy) forwardProviderUpstream(ctx context.Context, orig *http.Request, provider, path string, body []byte) (*http.Response, error) {
 	targetURL := p.upstreamURLFor(provider) + path
 	if orig != nil && orig.URL != nil && orig.URL.RawQuery != "" {
@@ -1460,22 +1588,36 @@ func (p *Proxy) forwardProviderUpstream(ctx context.Context, orig *http.Request,
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	for _, hdr := range []string{"Authorization", "x-api-key", "x-goog-api-key", "anthropic-version", "anthropic-beta"} {
-		for _, v := range orig.Header.Values(hdr) {
-			if v != "" {
-				req.Header.Add(hdr, v)
+	if orig != nil {
+		connTokens := make(map[string]struct{})
+		for _, connVal := range orig.Header.Values("Connection") {
+			for _, field := range strings.Split(connVal, ",") {
+				if f := strings.ToLower(strings.TrimSpace(field)); f != "" {
+					connTokens[f] = struct{}{}
+				}
+			}
+		}
+		for k, vals := range orig.Header {
+			lk := strings.ToLower(k)
+			if strings.HasPrefix(lk, "x-fusebox-") || lk == "host" || lk == "content-length" || lk == "cookie" || lk == "accept-encoding" {
+				continue
+			}
+			if _, hop := proxyHopByHopHeaders[lk]; hop {
+				continue
+			}
+			if _, connHdr := connTokens[lk]; connHdr {
+				continue
+			}
+			for _, v := range vals {
+				if v != "" {
+					req.Header.Add(k, v)
+				}
 			}
 		}
 	}
-	// Strip any internal Fusebox metadata headers so they never leak to upstream providers.
-	for k := range req.Header {
-		if strings.HasPrefix(strings.ToLower(k), "x-fusebox-") {
-			req.Header.Del(k)
-		}
+	if req.Header.Get("Content-Type") == "" {
+		req.Header.Set("Content-Type", "application/json")
 	}
-	// Strip Accept-Encoding so Go's http.Transport transparently negotiates and decompresses gzip.
-	req.Header.Del("Accept-Encoding")
 	return p.client.Do(req)
 }
 

@@ -67,24 +67,26 @@ type ToolDecision struct {
 
 // TurnRecordInput captures completed turn accounting metrics.
 type TurnRecordInput struct {
-	RunID            string
-	Tenant           string
-	Agent            string
-	Env              string
-	Model            string
-	PromptTokens     int
-	CompletionTokens int
-	CostUSD          float64
-	LatencyMs        int64
-	ToolName         string
-	ToolArgs         string
-	ToolOutput       string
-	ToolCalls        []protocol.RecordedToolCall
-	PromptPreview    string
-	ResponsePreview  string
-	Kind             string
-	Status           string
-	Message          string
+	RunID               string
+	Tenant              string
+	Agent               string
+	Env                 string
+	Model               string
+	PromptTokens        int
+	CacheCreationTokens int
+	CacheReadTokens     int
+	CompletionTokens    int
+	CostUSD             float64
+	LatencyMs           int64
+	ToolName            string
+	ToolArgs            string
+	ToolOutput          string
+	ToolCalls           []protocol.RecordedToolCall
+	PromptPreview       string
+	ResponsePreview     string
+	Kind                string
+	Status              string
+	Message             string
 }
 
 type spendSample struct {
@@ -105,6 +107,7 @@ type runState struct {
 	toolRing          []toolCallRecord
 	seenToolCallIDs   map[string]struct{}
 	seenHistoryCounts int
+	hardTripped       bool
 	trippedHTTPStatus int
 	trippedCode       string
 	lastActive        time.Time
@@ -589,7 +592,7 @@ func (e *Engine) CheckPreRequest(in PreRequestInput) (PreRequestDecision, *TripE
 		return dec, trip
 	}
 
-	if rs.summary.Status == "tripped" {
+	if rs.hardTripped {
 		status := rs.trippedHTTPStatus
 		code := rs.trippedCode
 		if status == 0 {
@@ -622,7 +625,8 @@ func (e *Engine) CheckPreRequest(in PreRequestInput) (PreRequestDecision, *TripE
 				Tool:       "egress_dlp",
 				Message:    msg,
 			}
-			e.tripRunLocked(rs, trip, 250.00)
+			// Recoverable refusal: reject this outbound secret without permanently bricking subsequent clean turns.
+			e.recordRecoverableRefusalLocked(rs, trip, 0)
 			e.appendEventLocked(rs, TraceEvent{
 				Turn:    rs.summary.Turns + 1,
 				Kind:    "dlp_redacted",
@@ -817,11 +821,12 @@ func (e *Engine) CheckToolCall(runID, tenant, agent, callID, toolName, argsJSON 
 			Tool:       toolName,
 			Message:    reason,
 		}
-		saved := 250.00
+		saved := 0.0
 		if amt, ok := policy.ExtractNumericField(argsJSON, "amount_usd"); ok && amt > 0 {
 			saved = amt
 		}
-		e.tripRunLocked(rs, trip, saved)
+		// Recoverable refusal: block this tool call without permanently bricking clean follow-up turns.
+		e.recordRecoverableRefusalLocked(rs, trip, saved)
 		e.appendEventLocked(rs, TraceEvent{
 			Turn:     rs.summary.Turns,
 			Kind:     "fuse_trip",
@@ -1002,26 +1007,31 @@ func (e *Engine) recordAndCheckLoopLocked(rs *runState, toolName, argsJSON strin
 	return nil
 }
 
-func estimateLoopSavings(rs *runState) float64 {
-	avg := 0.05
-	if rs.summary.Turns > 0 && rs.summary.SpentUSD > 0 {
-		avg = rs.summary.SpentUSD / float64(rs.summary.Turns)
-	}
-	projected := avg * 45.0
-	if projected < 18.50 {
-		projected = 18.50
-	}
-	return roundUSD(projected)
+func estimateLoopSavings(_ *runState) float64 {
+	// Never fabricate speculative loop savings without real billing evidence.
+	return 0
 }
 
-func (e *Engine) tripRunLocked(rs *runState, trip *TripError, estimatedSaved float64) {
+func (e *Engine) recordRecoverableRefusalLocked(rs *runState, trip *TripError, measuredSaved float64) {
 	rs.summary.Status = "tripped"
 	rs.summary.TrippedFuse = trip.Fuse
 	rs.summary.TrippedReason = trip.Message
 	rs.trippedHTTPStatus = trip.HTTPStatus
 	rs.trippedCode = trip.Code
-	if estimatedSaved > 0 {
-		rs.summary.EstimatedSavedUSD = roundUSD(rs.summary.EstimatedSavedUSD + estimatedSaved)
+	if measuredSaved > 0 {
+		rs.summary.EstimatedSavedUSD = roundUSD(rs.summary.EstimatedSavedUSD + measuredSaved)
+	}
+}
+
+func (e *Engine) tripRunLocked(rs *runState, trip *TripError, measuredSaved float64) {
+	rs.hardTripped = true
+	rs.summary.Status = "tripped"
+	rs.summary.TrippedFuse = trip.Fuse
+	rs.summary.TrippedReason = trip.Message
+	rs.trippedHTTPStatus = trip.HTTPStatus
+	rs.trippedCode = trip.Code
+	if measuredSaved > 0 {
+		rs.summary.EstimatedSavedUSD = roundUSD(rs.summary.EstimatedSavedUSD + measuredSaved)
 	}
 }
 
@@ -1035,9 +1045,14 @@ func (e *Engine) RecordTurn(in TurnRecordInput) TraceEvent {
 	if in.Env != "" {
 		rs.summary.Env = in.Env
 	}
+	// If a prior turn had a recoverable refusal (not hard-tripped), a clean turn returns the run to closed.
+	if !rs.hardTripped && rs.summary.Status == "tripped" && in.Status != "blocked" && in.Status != "tripped" && in.Status != "denied" {
+		rs.summary.Status = "closed"
+	}
 
 	rs.summary.Turns++
-	rs.summary.TotalTokens += in.PromptTokens + in.CompletionTokens
+	// Count non-cached-read billable tokens so prompt-cache hits don't exhaust max_tokens_per_run.
+	rs.summary.TotalTokens += in.PromptTokens + in.CacheCreationTokens + in.CompletionTokens
 	rs.summary.SpentUSD = roundUSD(rs.summary.SpentUSD + in.CostUSD)
 	if in.CostUSD > 0 {
 		rs.spentWindow = append(rs.spentWindow, spendSample{at: now, usd: in.CostUSD})
@@ -1160,7 +1175,7 @@ func (e *Engine) KillRun(runID, reason string) RunSummary {
 		RunID:      runID,
 		Message:    reason,
 	}
-	e.tripRunLocked(rs, trip, 25.00)
+	e.tripRunLocked(rs, trip, 0)
 	e.appendEventLocked(rs, TraceEvent{
 		Turn:    rs.summary.Turns,
 		Kind:    "fuse_trip",
@@ -1180,6 +1195,7 @@ func (e *Engine) ResetRun(runID string) (RunSummary, bool) {
 	if !ok {
 		return RunSummary{}, false
 	}
+	rs.hardTripped = false
 	rs.summary.Status = "closed"
 	rs.summary.TrippedFuse = ""
 	rs.summary.TrippedReason = ""

@@ -117,24 +117,40 @@ func ExtractOpenAIResponsesToolCalls(raw []byte) []ExtractedToolCall {
 	return out
 }
 
-// ExtractOpenAIResponsesUsage parses `usage.input_tokens` and `usage.output_tokens`
+// ExtractOpenAIResponsesUsageDetailed parses uncached input, cached input, and output tokens
 // from an OpenAI /v1/responses JSON response.
-func ExtractOpenAIResponsesUsage(raw []byte) (promptTok, compTok int) {
+func ExtractOpenAIResponsesUsageDetailed(raw []byte) (uncachedIn, cacheRead, compTok int) {
 	var body map[string]any
 	if err := json.Unmarshal(raw, &body); err != nil {
-		return 0, 0
+		return 0, 0, 0
 	}
 	u, ok := body["usage"].(map[string]any)
 	if !ok {
-		return 0, 0
+		return 0, 0, 0
 	}
+	var totalIn int
 	if v, ok := u["input_tokens"].(float64); ok {
-		promptTok = int(v)
+		totalIn = int(v)
+	}
+	if details, ok := u["input_tokens_details"].(map[string]any); ok {
+		if v, ok := details["cached_tokens"].(float64); ok {
+			cacheRead = int(v)
+		}
+	}
+	uncachedIn = totalIn - cacheRead
+	if uncachedIn < 0 {
+		uncachedIn = 0
 	}
 	if v, ok := u["output_tokens"].(float64); ok {
 		compTok = int(v)
 	}
-	return promptTok, compTok
+	return uncachedIn, cacheRead, compTok
+}
+
+// ExtractOpenAIResponsesUsage parses total input and output tokens from an OpenAI /v1/responses response.
+func ExtractOpenAIResponsesUsage(raw []byte) (promptTok, compTok int) {
+	uncachedIn, cacheRead, out := ExtractOpenAIResponsesUsageDetailed(raw)
+	return uncachedIn + cacheRead, out
 }
 
 // RewriteOpenAIResponsesToolCallArgs rewrites `output[].arguments` in-place for a
@@ -279,22 +295,37 @@ func ExtractGeminiFunctionCalls(raw []byte) []ExtractedToolCall {
 	return out
 }
 
-// ExtractGeminiUsage parses `usageMetadata.promptTokenCount` and
-// `usageMetadata.candidatesTokenCount` from a Gemini object or JSON-array response.
-func ExtractGeminiUsage(raw []byte) (promptTok, compTok int) {
+// ExtractGeminiUsageDetailed parses uncached input, cached input, and output tokens
+// from a Gemini object or JSON-array response.
+func ExtractGeminiUsageDetailed(raw []byte) (uncachedIn, cacheRead, compTok int) {
+	var totalIn int
 	for _, body := range decodeGeminiDocs(raw) {
 		u, ok := body["usageMetadata"].(map[string]any)
 		if !ok {
 			continue
 		}
-		if v, ok := u["promptTokenCount"].(float64); ok && int(v) > promptTok {
-			promptTok = int(v)
+		if v, ok := u["promptTokenCount"].(float64); ok && int(v) > totalIn {
+			totalIn = int(v)
+		}
+		if v, ok := u["cachedContentTokenCount"].(float64); ok && int(v) > cacheRead {
+			cacheRead = int(v)
 		}
 		if v, ok := u["candidatesTokenCount"].(float64); ok && int(v) > compTok {
 			compTok = int(v)
 		}
 	}
-	return promptTok, compTok
+	uncachedIn = totalIn - cacheRead
+	if uncachedIn < 0 {
+		uncachedIn = 0
+	}
+	return uncachedIn, cacheRead, compTok
+}
+
+// ExtractGeminiUsage parses `usageMetadata.promptTokenCount` and
+// `usageMetadata.candidatesTokenCount` from a Gemini object or JSON-array response.
+func ExtractGeminiUsage(raw []byte) (promptTok, compTok int) {
+	uncachedIn, cacheRead, out := ExtractGeminiUsageDetailed(raw)
+	return uncachedIn + cacheRead, out
 }
 
 // RewriteGeminiFunctionCallArgs rewrites the first matching

@@ -94,8 +94,7 @@ func TestRelayAnthropicSSEIncludesCacheTokens(t *testing.T) {
 	rec := httptest.NewRecorder()
 	sum := proxy.RelayAnthropicSSE(rec, http.StatusOK, strings.NewReader(stream), "claude-sonnet-4")
 
-	wantPrompt := 120 + 1500 + 8000
-	if sum.PromptTokens != wantPrompt || sum.CompletionTokens != 42 {
-		t.Fatalf("expected PromptTokens=%d CompletionTokens=42, got %+v", wantPrompt, sum)
+	if sum.PromptTokens != 120 || sum.CacheCreationTokens != 1500 || sum.CacheReadTokens != 8000 || sum.CompletionTokens != 42 {
+		t.Fatalf("expected PromptTokens=120 CacheCreationTokens=1500 CacheReadTokens=8000 CompletionTokens=42, got %+v", sum)
 	}
 }

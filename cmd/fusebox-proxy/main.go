@@ -26,6 +26,7 @@ func main() {
 		os.Exit(runDemoCommand(os.Args[2:]))
 	}
 
+	host := flag.String("host", envOrDefault("HOST", "127.0.0.1"), "HTTP bind host (default 127.0.0.1; use 0.0.0.0 to expose on all interfaces)")
 	port := flag.String("port", envOrDefault("PORT", "4100"), "HTTP listen port")
 	upstreamURL := flag.String("upstream", envOrDefault("UPSTREAM_URL", "https://api.openai.com"), "Default upstream LLM or MCP base URL")
 	openaiUpstream := flag.String("openai-upstream", envOrDefault("OPENAI_UPSTREAM_URL", ""), "Optional OpenAI upstream base URL for /v1/chat/completions and /v1/responses")
@@ -46,13 +47,27 @@ func main() {
 	logger := obs.NewLogger("fusebox-proxy", slog.LevelInfo)
 	metrics := obs.NewRegistry()
 
+	policyExplicit := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "policy" {
+			policyExplicit = true
+		}
+	})
+	if strings.TrimSpace(os.Getenv("POLICY_FILE")) != "" {
+		policyExplicit = true
+	}
+
 	pol := policy.DefaultPolicy()
 	if *policyFile != "" {
-		if loaded, err := policy.LoadFile(*policyFile); err == nil {
+		loaded, err := policy.LoadFile(*policyFile)
+		if err == nil {
 			pol = loaded
 			logger.Info("loaded policy", "policy_file", *policyFile, "tool_rules", len(pol.Tools))
+		} else if !policyExplicit && errors.Is(err, os.ErrNotExist) {
+			logger.Info("using built-in default policy", "policy_file", *policyFile, "reason", "default file not found")
 		} else {
-			logger.Info("using built-in default policy", "policy_file", *policyFile, "reason", err.Error())
+			logger.Error("failed to load policy file", "policy_file", *policyFile, "error", err.Error())
+			os.Exit(1)
 		}
 	}
 
@@ -83,7 +98,7 @@ func main() {
 	}
 
 	handler := obs.RequestID(obs.RecoverAndLog(logger, metrics, p))
-	addr := ":" + strings.TrimPrefix(*port, ":")
+	addr := net.JoinHostPort(strings.TrimSpace(*host), strings.TrimPrefix(*port, ":"))
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           handler,
@@ -98,7 +113,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	logger.Info("listening", "version", version, "addr", "http://127.0.0.1"+addr, "upstream_url", *upstreamURL)
+	logger.Info("listening", "version", version, "addr", "http://"+addr, "upstream_url", *upstreamURL)
 
 	srvErrCh := make(chan error, 1)
 	go func() {

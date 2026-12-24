@@ -170,8 +170,23 @@ func RelayOpenAIResponsesSSE(
 				sum.Model = m
 			}
 			if u, ok := respObj["usage"].(map[string]any); ok {
-				if v, ok := u["input_tokens"].(float64); ok && int(v) > sum.PromptTokens {
-					sum.PromptTokens = int(v)
+				cached := 0
+				if details, ok := u["input_tokens_details"].(map[string]any); ok {
+					if cv, ok := details["cached_tokens"].(float64); ok && int(cv) > 0 {
+						cached = int(cv)
+					}
+				}
+				if v, ok := u["input_tokens"].(float64); ok {
+					uncached := int(v) - cached
+					if uncached < 0 {
+						uncached = 0
+					}
+					if uncached > sum.PromptTokens {
+						sum.PromptTokens = uncached
+					}
+					if cached > sum.CacheReadTokens {
+						sum.CacheReadTokens = cached
+					}
 				}
 				if v, ok := u["output_tokens"].(float64); ok && int(v) > sum.CompletionTokens {
 					sum.CompletionTokens = int(v)
@@ -349,8 +364,21 @@ func RelayGeminiSSE(
 		}
 
 		if uMeta, ok := chunk["usageMetadata"].(map[string]any); ok {
-			if v, ok := uMeta["promptTokenCount"].(float64); ok && int(v) > sum.PromptTokens {
-				sum.PromptTokens = int(v)
+			cached := 0
+			if cv, ok := uMeta["cachedContentTokenCount"].(float64); ok && int(cv) > 0 {
+				cached = int(cv)
+			}
+			if v, ok := uMeta["promptTokenCount"].(float64); ok {
+				uncached := int(v) - cached
+				if uncached < 0 {
+					uncached = 0
+				}
+				if uncached > sum.PromptTokens {
+					sum.PromptTokens = uncached
+				}
+				if cached > sum.CacheReadTokens {
+					sum.CacheReadTokens = cached
+				}
 			}
 			if v, ok := uMeta["candidatesTokenCount"].(float64); ok && int(v) > sum.CompletionTokens {
 				sum.CompletionTokens = int(v)

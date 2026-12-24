@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,8 +23,12 @@ func (p *Proxy) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 	runID, tenant, agent, env := extractHeaders(r)
 	w.Header().Set(protocol.HeaderRunID, runID)
 
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
+	rawBody, err := readBoundedBody(r.Body, maxProxyBodyBytes)
 	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": map[string]any{"code": "payload_too_large", "message": "request body exceeds 16 MiB limit"}})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "failed to read request body"}})
 		return
 	}
@@ -102,10 +107,14 @@ func (p *Proxy) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 		modelUsed = effectiveModel
 	}
 
-	promptTok, compTok := llmwire.ExtractOpenAIResponsesUsage(respBytes)
+	promptTok, cacheReadTok, compTok := llmwire.ExtractOpenAIResponsesUsageDetailed(respBytes)
 	var costUSD float64
-	if promptTok > 0 || compTok > 0 {
-		costUSD = pricing.EstimateCostUSD(modelUsed, promptTok, compTok)
+	if promptTok > 0 || cacheReadTok > 0 || compTok > 0 {
+		costUSD = pricing.EstimateDetailedCostUSD(modelUsed, pricing.TokenUsage{
+			UncachedInputTokens: promptTok,
+			CacheReadTokens:     cacheReadTok,
+			OutputTokens:        compTok,
+		})
 	} else if upstreamResp.StatusCode >= 200 && upstreamResp.StatusCode < 300 {
 		promptTok, compTok, costUSD = pricing.EstimateFallback(modelUsed, len(forwardBody), len(respBytes))
 	}
@@ -163,10 +172,13 @@ func (p *Proxy) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if out.editedArgs != "" {
-				if rewritten, ok := llmwire.RewriteOpenAIResponsesToolCallArgs(modifiedBody, tc.ID, tc.Name, out.editedArgs); ok {
-					modifiedBody = rewritten
-					w.Header().Set("X-Fusebox-Args-Edited", "true")
+				rewritten, ok := llmwire.RewriteOpenAIResponsesToolCallArgs(modifiedBody, tc.ID, tc.Name, out.editedArgs)
+				if !ok {
+					writeTripError(w, editApplyFailedError(runID, tc.Name))
+					return
 				}
+				modifiedBody = rewritten
+				w.Header().Set("X-Fusebox-Args-Edited", "true")
 			}
 		}
 	}
@@ -191,8 +203,12 @@ func (p *Proxy) handleGeminiGenerate(w http.ResponseWriter, r *http.Request) {
 	runID, tenant, agent, env := extractHeaders(r)
 	w.Header().Set(protocol.HeaderRunID, runID)
 
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
+	rawBody, err := readBoundedBody(r.Body, maxProxyBodyBytes)
 	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": map[string]any{"code": "payload_too_large", "message": "request body exceeds 16 MiB limit"}})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "failed to read request body"}})
 		return
 	}
@@ -257,10 +273,14 @@ func (p *Proxy) handleGeminiGenerate(w http.ResponseWriter, r *http.Request) {
 	}
 	latencyMs := time.Since(start).Milliseconds()
 
-	promptTok, compTok := llmwire.ExtractGeminiUsage(respBytes)
+	promptTok, cacheReadTok, compTok := llmwire.ExtractGeminiUsageDetailed(respBytes)
 	var costUSD float64
-	if promptTok > 0 || compTok > 0 {
-		costUSD = pricing.EstimateCostUSD(effectiveModel, promptTok, compTok)
+	if promptTok > 0 || cacheReadTok > 0 || compTok > 0 {
+		costUSD = pricing.EstimateDetailedCostUSD(effectiveModel, pricing.TokenUsage{
+			UncachedInputTokens: promptTok,
+			CacheReadTokens:     cacheReadTok,
+			OutputTokens:        compTok,
+		})
 	} else if upstreamResp.StatusCode >= 200 && upstreamResp.StatusCode < 300 {
 		promptTok, compTok, costUSD = pricing.EstimateFallback(effectiveModel, len(rawBody), len(respBytes))
 	}
@@ -318,10 +338,13 @@ func (p *Proxy) handleGeminiGenerate(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if out.editedArgs != "" {
-				if rewritten, ok := llmwire.RewriteGeminiFunctionCallArgs(modifiedBody, tc.ID, tc.Name, out.editedArgs); ok {
-					modifiedBody = rewritten
-					w.Header().Set("X-Fusebox-Args-Edited", "true")
+				rewritten, ok := llmwire.RewriteGeminiFunctionCallArgs(modifiedBody, tc.ID, tc.Name, out.editedArgs)
+				if !ok {
+					writeTripError(w, editApplyFailedError(runID, tc.Name))
+					return
 				}
+				modifiedBody = rewritten
+				w.Header().Set("X-Fusebox-Args-Edited", "true")
 			}
 		}
 	}

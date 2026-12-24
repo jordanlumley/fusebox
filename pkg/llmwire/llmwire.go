@@ -28,9 +28,12 @@ type OpenAIToolCall struct {
 }
 
 type OpenAIUsage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
+	PromptTokens        int `json:"prompt_tokens"`
+	CompletionTokens    int `json:"completion_tokens"`
+	TotalTokens         int `json:"total_tokens"`
+	PromptTokensDetails *struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details,omitempty"`
 }
 
 type OpenAIResponse struct {
@@ -188,14 +191,29 @@ func RewriteMCPArguments(raw []byte, newArgsJSON string) ([]byte, bool) {
 	return out, true
 }
 
-// CopyUpstreamHeaders copies safe diagnostic headers from an upstream provider response
+// CopyUpstreamHeaders copies safe diagnostic and session headers from an upstream provider response
 // while clearing Content-Encoding and Content-Length so the response body can be modified cleanly.
 func CopyUpstreamHeaders(w http.ResponseWriter, src http.Header) {
-	for _, h := range []string{"X-Request-Id", "Openai-Organization", "Anthropic-Organization-Id"} {
+	for _, h := range []string{"X-Request-Id", "Openai-Organization", "Anthropic-Organization-Id", "Mcp-Session-Id", "Mcp-Protocol-Version"} {
 		if v := src.Get(h); v != "" {
 			w.Header().Set(h, v)
 		}
 	}
 	w.Header().Del("Content-Encoding")
 	w.Header().Del("Content-Length")
+}
+
+// IsMCPErrorResponse returns true when a JSON-RPC 2.0 MCP response contains a
+// top-level error object or a tool execution result with result.isError == true.
+func IsMCPErrorResponse(raw []byte) bool {
+	var doc struct {
+		Error  any `json:"error"`
+		Result *struct {
+			IsError bool `json:"isError"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return false
+	}
+	return doc.Error != nil || (doc.Result != nil && doc.Result.IsError)
 }

@@ -369,13 +369,14 @@ func TestProxyForwardHeadersAndGzipDecompression(t *testing.T) {
 		}
 	}
 
-	// Verify Anthropic non-streaming cache token extraction (50 + 1000 + 4000 input + 25 output = 5075 total).
+	// Verify Anthropic non-streaming cache token extraction:
+	// billable non-cache-read tokens = 50 uncached + 1000 cache write + 25 output = 1075 (4000 cache reads excluded from token cap).
 	run, ok := p.Engine().GetRun("hdr-test-1")
 	if !ok {
 		t.Fatalf("expected run hdr-test-1 to be recorded")
 	}
-	if run.TotalTokens != 5075 {
-		t.Fatalf("expected TotalTokens=5075 (including cache tokens), got %d", run.TotalTokens)
+	if run.TotalTokens != 1075 {
+		t.Fatalf("expected billable non-cache-read TotalTokens=1075, got %d", run.TotalTokens)
 	}
 }
 
@@ -619,8 +620,8 @@ func TestProxyStreamingToolCallEnforcementAnthropic(t *testing.T) {
 		t.Fatalf("expected Anthropic SSE error event, got: %s", outStr)
 	}
 	run, ok := p.Engine().GetRun("stream-deny-anth")
-	if !ok || run.Status != "tripped" || run.TotalTokens != 730 {
-		t.Fatalf("expected tripped run with 730 tokens (200+500+30), got %+v", run)
+	if !ok || run.Status != "tripped" || run.TotalTokens != 230 {
+		t.Fatalf("expected tripped run with 230 non-cache-read tokens (200+30; 500 cache reads excluded from cap), got %+v", run)
 	}
 
 	// 2. Approved with edited args on Anthropic tool_use stream.

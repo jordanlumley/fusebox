@@ -27,15 +27,17 @@ type StreamToolCall struct {
 
 // StreamSummary holds token usage, streamed output size, and reconstructed tool calls from an SSE stream.
 type StreamSummary struct {
-	Model            string
-	PromptTokens     int
-	CompletionTokens int
-	OutputChars      int
-	TotalBytes       int
-	ResponsePreview  string
-	ToolCalls        []StreamToolCall
-	Blocked          bool
-	TripError        *fuses.TripError
+	Model               string
+	PromptTokens        int
+	CacheCreationTokens int
+	CacheReadTokens     int
+	CompletionTokens    int
+	OutputChars         int
+	TotalBytes          int
+	ResponsePreview     string
+	ToolCalls           []StreamToolCall
+	Blocked             bool
+	TripError           *fuses.TripError
 }
 
 // StreamToolCallDecision communicates whether a reconstructed streamed tool call may be flushed.
@@ -117,7 +119,16 @@ func RelayOpenAISSE(w http.ResponseWriter, statusCode int, body io.Reader, defau
 						sum.Model = chunk.Model
 					}
 					if chunk.Usage != nil && (chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0) {
-						sum.PromptTokens = chunk.Usage.PromptTokens
+						cached := 0
+						if chunk.Usage.PromptTokensDetails != nil && chunk.Usage.PromptTokensDetails.CachedTokens > 0 {
+							cached = chunk.Usage.PromptTokensDetails.CachedTokens
+						}
+						uncached := chunk.Usage.PromptTokens - cached
+						if uncached < 0 {
+							uncached = 0
+						}
+						sum.PromptTokens = uncached
+						sum.CacheReadTokens = cached
 						sum.CompletionTokens = chunk.Usage.CompletionTokens
 					}
 					for _, ch := range chunk.Choices {
@@ -386,7 +397,9 @@ func RelayAnthropicSSE(w http.ResponseWriter, statusCode int, body io.Reader, de
 	}
 	flushCurrentFrame()
 
-	sum.PromptTokens = inTok + cacheCreateTok + cacheReadTok
+	sum.PromptTokens = inTok
+	sum.CacheCreationTokens = cacheCreateTok
+	sum.CacheReadTokens = cacheReadTok
 	sum.CompletionTokens = outTok
 
 	var idxs []int
