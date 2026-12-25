@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-REPO="jordanlumley/fusebox"
+REPO="usefusebox/fusebox"
 BINARY="fusebox-proxy"
 INSTALL_DIR="${FUSEBOX_INSTALL_DIR:-/usr/local/bin}"
 

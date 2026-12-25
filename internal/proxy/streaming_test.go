@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jordanlumley/fusebox/internal/proxy"
+	"github.com/usefusebox/fusebox/internal/proxy"
 )
 
 func TestRelayOpenAISSEParsesUsageAndStreamedToolCalls(t *testing.T) {

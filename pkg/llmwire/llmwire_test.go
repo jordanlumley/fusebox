@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jordanlumley/fusebox/pkg/fuses"
-	"github.com/jordanlumley/fusebox/pkg/protocol"
+	"github.com/usefusebox/fusebox/pkg/fuses"
+	"github.com/usefusebox/fusebox/pkg/protocol"
 )
 
 func TestRewriteHelpers(t *testing.T) {

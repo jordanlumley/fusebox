@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jordanlumley/fusebox/pkg/mcpguard"
-	"github.com/jordanlumley/fusebox/pkg/protocol"
+	"github.com/usefusebox/fusebox/pkg/mcpguard"
+	"github.com/usefusebox/fusebox/pkg/protocol"
 )
 
 func TestBuildAndFormatters(t *testing.T) {

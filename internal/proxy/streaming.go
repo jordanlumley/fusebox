@@ -4,7 +4,7 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/jordanlumley/fusebox/pkg/llmwire"
+	"github.com/usefusebox/fusebox/pkg/llmwire"
 )
 
 // Type aliases onto pkg/llmwire so callers keep full compatibility.

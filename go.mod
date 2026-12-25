@@ -1,3 +1,3 @@
-module github.com/jordanlumley/fusebox
+module github.com/usefusebox/fusebox
 
 go 1.24.0

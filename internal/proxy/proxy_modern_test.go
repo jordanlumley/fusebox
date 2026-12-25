@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jordanlumley/fusebox/pkg/policy"
+	"github.com/usefusebox/fusebox/pkg/policy"
 )
 
 func TestProxyMultiUpstreamResponsesAndGemini(t *testing.T) {

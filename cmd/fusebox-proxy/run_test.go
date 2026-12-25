@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jordanlumley/fusebox/pkg/receipt"
+	"github.com/usefusebox/fusebox/pkg/receipt"
 )
 
 // TestExecuteRunWrap_EndToEnd verifies `fusebox-proxy run -- <command>`:

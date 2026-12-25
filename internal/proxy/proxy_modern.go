@@ -9,11 +9,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jordanlumley/fusebox/pkg/fuses"
-	"github.com/jordanlumley/fusebox/pkg/llmwire"
-	"github.com/jordanlumley/fusebox/pkg/policy"
-	"github.com/jordanlumley/fusebox/pkg/pricing"
-	"github.com/jordanlumley/fusebox/pkg/protocol"
+	"github.com/usefusebox/fusebox/pkg/fuses"
+	"github.com/usefusebox/fusebox/pkg/llmwire"
+	"github.com/usefusebox/fusebox/pkg/policy"
+	"github.com/usefusebox/fusebox/pkg/pricing"
+	"github.com/usefusebox/fusebox/pkg/protocol"
 )
 
 // handleOpenAIResponses proxies OpenAI's modern /v1/responses API through all

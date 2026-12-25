@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jordanlumley/fusebox/pkg/protocol"
+	"github.com/usefusebox/fusebox/pkg/protocol"
 )
 
 // ScenarioResult aliases protocol.ScenarioResult.

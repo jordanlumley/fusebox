@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jordanlumley/fusebox/internal/proxy"
-	"github.com/jordanlumley/fusebox/pkg/policy"
-	"github.com/jordanlumley/fusebox/pkg/pricing"
+	"github.com/usefusebox/fusebox/internal/proxy"
+	"github.com/usefusebox/fusebox/pkg/policy"
+	"github.com/usefusebox/fusebox/pkg/pricing"
 )
 
 func TestBet0ClaudeCodeCachePricingSessionCorrelationAndTokenCap(t *testing.T) {

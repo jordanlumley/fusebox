@@ -10,7 +10,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/jordanlumley/fusebox/pkg/protocol"
+	"github.com/usefusebox/fusebox/pkg/protocol"
 )
 
 func appendBoundedUTF8(b *strings.Builder, delta string, limit int) {

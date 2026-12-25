@@ -1,6 +1,6 @@
 # Fusebox — Architecture
 
-**Repository:** `github.com/jordanlumley/fusebox` (Public · Apache-2.0)
+**Repository:** `github.com/usefusebox/fusebox` (Public · Apache-2.0)
 
 ---
 

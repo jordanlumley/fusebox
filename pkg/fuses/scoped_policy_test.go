@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jordanlumley/fusebox/pkg/policy"
+	"github.com/usefusebox/fusebox/pkg/policy"
 )
 
 func TestScopedPolicyProviderSafeDowngradeAndCustomDLP(t *testing.T) {

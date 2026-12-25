@@ -10,4 +10,4 @@ Fusebox is designed to keep your LLM API keys, prompts, and tool arguments insid
 ## Reporting a Vulnerability
 Please do **not** open a public GitHub issue for security vulnerabilities.
 
-Instead, use [GitHub Private Vulnerability Reporting](https://github.com/jordanlumley/fusebox/security/advisories/new) on this repository with reproduction steps and impact details. You can expect an initial response within 48 hours.
+Instead, use [GitHub Private Vulnerability Reporting](https://github.com/usefusebox/fusebox/security/advisories/new) on this repository with reproduction steps and impact details. You can expect an initial response within 48 hours.

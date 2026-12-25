@@ -14,9 +14,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jordanlumley/fusebox/internal/proxy"
-	"github.com/jordanlumley/fusebox/pkg/obs"
-	"github.com/jordanlumley/fusebox/pkg/policy"
+	"github.com/usefusebox/fusebox/internal/proxy"
+	"github.com/usefusebox/fusebox/pkg/obs"
+	"github.com/usefusebox/fusebox/pkg/policy"
 )
 
 var version = "dev"

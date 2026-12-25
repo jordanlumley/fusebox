@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jordanlumley/fusebox/internal/proxy"
-	"github.com/jordanlumley/fusebox/pkg/policy"
-	"github.com/jordanlumley/fusebox/pkg/protocol"
+	"github.com/usefusebox/fusebox/internal/proxy"
+	"github.com/usefusebox/fusebox/pkg/policy"
+	"github.com/usefusebox/fusebox/pkg/protocol"
 )
 
 // TestConcurrentSubagents_AtomicSharedBudgetReservation verifies that parallel

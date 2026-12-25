@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jordanlumley/fusebox/pkg/chaos"
+	"github.com/usefusebox/fusebox/pkg/chaos"
 )
 
 func main() {

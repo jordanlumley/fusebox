@@ -10,7 +10,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/jordanlumley/fusebox/pkg/protocol"
+	"github.com/usefusebox/fusebox/pkg/protocol"
 )
 
 var compiledRegexCache sync.Map // map[string]*regexp.Regexp

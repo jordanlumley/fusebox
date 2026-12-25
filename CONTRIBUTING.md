@@ -9,7 +9,7 @@ Thanks for your interest in contributing to Fusebox!
 
 ## Local Development
 ```bash
-git clone https://github.com/jordanlumley/fusebox.git
+git clone https://github.com/usefusebox/fusebox.git
 cd fusebox
 make test
 make bench

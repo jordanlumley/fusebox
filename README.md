@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jordanlumley/fusebox/actions/workflows/ci.yml"><img src="https://github.com/jordanlumley/fusebox/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/jordanlumley/fusebox/releases"><img src="https://img.shields.io/github/v/release/jordanlumley/fusebox?color=F97316" alt="Release" /></a>
+  <a href="https://github.com/usefusebox/fusebox/actions/workflows/ci.yml"><img src="https://github.com/usefusebox/fusebox/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/usefusebox/fusebox/releases"><img src="https://img.shields.io/github/v/release/usefusebox/fusebox?color=F97316" alt="Release" /></a>
   <img src="https://img.shields.io/badge/go-1.24%20(0%20deps)-00ADD8" alt="Go 1.24 zero dependencies" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-34D399" alt="Apache 2.0 License" /></a>
 </p>
@@ -25,12 +25,12 @@ AI agents fail in ways standard API gateways never catch: infinite tool loops bu
 
 ### One-line installer (macOS & Linux)
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jordanlumley/fusebox/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/usefusebox/fusebox/main/scripts/install.sh | sh
 ```
 
 ### Go install
 ```bash
-go install github.com/jordanlumley/fusebox/cmd/fusebox-proxy@latest
+go install github.com/usefusebox/fusebox/cmd/fusebox-proxy@latest
 ```
 
 ### Docker
@@ -64,7 +64,7 @@ fusebox-proxy run \
 
 **GitHub Actions (PR Run Receipt in `$GITHUB_STEP_SUMMARY`)**
 ```yaml
-- uses: jordanlumley/fusebox@v0.5.0
+- uses: usefusebox/fusebox@v0.5.2
   with:
     budget: "2.00"
     rehearse: "true"
@@ -75,7 +75,7 @@ fusebox-proxy run \
 ```bash
 fusebox-proxy --upstream https://api.openai.com --policy ./fusebox.yaml
 ```
-*(Or test all fuses locally right now with `$0` API spend: `git clone https://github.com/jordanlumley/fusebox && cd fusebox && make demo`)*
+*(Or test all fuses locally right now with `$0` API spend: `git clone https://github.com/usefusebox/fusebox && cd fusebox && make demo`)*
 
 Point your SDK at `http://127.0.0.1:4100` (2 lines, zero SDK lock-in):
 

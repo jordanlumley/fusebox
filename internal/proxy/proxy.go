@@ -17,14 +17,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jordanlumley/fusebox/pkg/audit"
-	"github.com/jordanlumley/fusebox/pkg/fuses"
-	"github.com/jordanlumley/fusebox/pkg/llmwire"
-	"github.com/jordanlumley/fusebox/pkg/mcpguard"
-	"github.com/jordanlumley/fusebox/pkg/obs"
-	"github.com/jordanlumley/fusebox/pkg/policy"
-	"github.com/jordanlumley/fusebox/pkg/pricing"
-	"github.com/jordanlumley/fusebox/pkg/protocol"
+	"github.com/usefusebox/fusebox/pkg/audit"
+	"github.com/usefusebox/fusebox/pkg/fuses"
+	"github.com/usefusebox/fusebox/pkg/llmwire"
+	"github.com/usefusebox/fusebox/pkg/mcpguard"
+	"github.com/usefusebox/fusebox/pkg/obs"
+	"github.com/usefusebox/fusebox/pkg/policy"
+	"github.com/usefusebox/fusebox/pkg/pricing"
+	"github.com/usefusebox/fusebox/pkg/protocol"
 )
 
 // Config configures the Fusebox Data Plane proxy.

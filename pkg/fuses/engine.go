@@ -11,10 +11,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jordanlumley/fusebox/pkg/audit"
-	"github.com/jordanlumley/fusebox/pkg/policy"
-	"github.com/jordanlumley/fusebox/pkg/pricing"
-	"github.com/jordanlumley/fusebox/pkg/protocol"
+	"github.com/usefusebox/fusebox/pkg/audit"
+	"github.com/usefusebox/fusebox/pkg/policy"
+	"github.com/usefusebox/fusebox/pkg/pricing"
+	"github.com/usefusebox/fusebox/pkg/protocol"
 )
 
 // Type aliases onto pkg/protocol so OSS and Cloud share identical wire types.

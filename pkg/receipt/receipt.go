@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jordanlumley/fusebox/pkg/mcpguard"
-	"github.com/jordanlumley/fusebox/pkg/protocol"
+	"github.com/usefusebox/fusebox/pkg/mcpguard"
+	"github.com/usefusebox/fusebox/pkg/protocol"
 )
 
 // ToolActionSummary captures a concise, reviewer-friendly record of an external tool or MCP action.
